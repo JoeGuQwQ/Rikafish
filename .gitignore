@@ -1,0 +1,16 @@
+/target/
+/.local/
+/.pi/
+/dist/
+/reports/**
+!/reports/**/
+!/reports/arena-001/RESULTS.md
+!/reports/baseline/PLAN.md
+!/reports/parity/RESULTS.md
+!/reports/speed/PROGRESS.md
+!/reports/parallel/uci.txt
+!/reports/arena-001/result.json
+*.nnue
+*.part
+*.exe
+__pycache__/

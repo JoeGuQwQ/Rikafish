@@ -1,0 +1,373 @@
+use super::{Affine, Delta, Row, WIDTH};
+
+// AVX2: interleaving 2 byte rows yields lanes 0..7,16..23,8..15,24..31.
+// Permute the bias only; the final pack naturally undoes this permutation.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+pub(super) fn prepare(bias: &mut [i16; WIDTH], weights: &mut [u8]) {
+    for block in bias.as_chunks_mut::<32>().0 {
+        block[8..24].rotate_left(8);
+    }
+    for x in weights {
+        *x ^= 128;
+    }
+}
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+pub(super) fn prepare(_bias: &mut [i16; WIDTH], _weights: &mut [u8]) {}
+
+#[inline]
+pub(super) fn activate<const SHIFT: i32, const SQ_SHIFT: i32>(
+    data: &[i32; 32],
+    out: &mut [u8; 64],
+) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    // SAFETY: loads span exactly 32 i32s, stores exactly 64 bytes. Packed
+    // lanes [0,2,1,3] are restored to their logical order by the final shuffle.
+    unsafe {
+        use std::arch::x86_64::*;
+        let load = |j| _mm256_loadu_si256(data.as_ptr().add(j).cast());
+        let a = _mm256_packs_epi32(load(0), load(8));
+        let b = _mm256_packs_epi32(load(16), load(24));
+        let square = |x| _mm256_srli_epi16::<SQ_SHIFT>(_mm256_mulhi_epi16(x, x));
+        let sq = _mm256_packs_epi16(square(a), square(b));
+        let linear = _mm256_max_epi8(
+            _mm256_setzero_si256(),
+            _mm256_packs_epi16(_mm256_srai_epi16::<SHIFT>(a), _mm256_srai_epi16::<SHIFT>(b)),
+        );
+        let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+        _mm256_storeu_si256(
+            out.as_mut_ptr().cast(),
+            _mm256_permutevar8x32_epi32(sq, order),
+        );
+        _mm256_storeu_si256(
+            out.as_mut_ptr().add(32).cast(),
+            _mm256_permutevar8x32_epi32(linear, order),
+        );
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    for (i, &x) in data.iter().enumerate() {
+        let x = x.clamp(-32768, 32767);
+        out[i] = (((x * x) >> (SHIFT * 2 + 7)).min(127)) as u8;
+        out[i + 32] = (x >> SHIFT).clamp(0, 127) as u8;
+    }
+}
+
+#[inline]
+pub(super) fn output(input: &[u8; 128], weights: &[i8; 128]) -> i32 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    // SAFETY: four complete 32-byte loads from each array. Products of two
+    // activations (0..127) by signed weights fit even the AVX2 i16 pair sum.
+    unsafe {
+        use std::arch::x86_64::*;
+        let mut acc = _mm256_setzero_si256();
+        for i in (0..128).step_by(32) {
+            let x = _mm256_loadu_si256(input.as_ptr().add(i).cast());
+            let w = _mm256_loadu_si256(weights.as_ptr().add(i).cast());
+            #[cfg(target_feature = "avxvnni")]
+            {
+                acc = _mm256_dpbusd_avx_epi32(acc, x, w);
+            }
+            #[cfg(not(target_feature = "avxvnni"))]
+            {
+                acc = _mm256_add_epi32(
+                    acc,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(x, w), _mm256_set1_epi16(1)),
+                );
+            }
+        }
+        std::mem::transmute::<__m256i, [i32; 8]>(acc)
+            .into_iter()
+            .sum()
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    input
+        .iter()
+        .zip(weights)
+        .map(|(&x, &w)| x as i32 * w as i32)
+        .sum()
+}
+
+#[inline]
+pub(super) fn transform(a: &[i16; WIDTH], out: &mut [u8; 512]) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    // SAFETY: each iteration reads 32 words within each 512-word half and
+    // stores 32 bytes within `out`. AVX2 follows from the target configuration.
+    unsafe {
+        use std::arch::x86_64::*;
+        let max = _mm256_set1_epi16(255);
+        for i in (0..512).step_by(32) {
+            let load = |j| _mm256_loadu_si256(a.as_ptr().add(j).cast());
+            let product = |j| {
+                let x = _mm256_max_epi16(_mm256_setzero_si256(), _mm256_min_epi16(max, load(j)));
+                let y = _mm256_min_epi16(max, load(j + 512));
+                // packus clamps negative products. For positive y, the signed
+                // high word of (x << 7) * y exactly equals (x * y) >> 9.
+                _mm256_mulhi_epi16(_mm256_slli_epi16(x, 7), y)
+            };
+            let packed = _mm256_packus_epi16(product(i), product(i + 16));
+            _mm256_storeu_si256(out.as_mut_ptr().add(i).cast(), packed);
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    for i in 0..512 {
+        let x = a[i].clamp(0, 255) as u16;
+        let y = a[i + 512].clamp(0, 255) as u16;
+        out[i] = ((x * y) >> 9) as u8;
+    }
+}
+
+// Process 128 lanes per tile, applying every dirty row before the only store.
+// The two sums must not alias, including on repeated evaluation of the same ply.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline(never)]
+pub(super) fn update(seed: &[i16; WIDTH], a: &mut [i16; WIDTH], rows: &[Row], d: &Delta) {
+    use std::arch::x86_64::*;
+    static ZERO: Row = Row([-128; WIDTH]);
+    let count = d.end - d.begin;
+    let removed = 128 - d.begin;
+    let padded = (count + 1) & !1;
+    // The usual incremental change needs only a few row pointers. Keep the
+    // full buffer for refreshes, but avoid touching 2 KiB for every view.
+    let mut small;
+    let mut large;
+    let active: &mut [&Row] = if padded <= 32 {
+        small = [&ZERO; 32];
+        &mut small
+    } else {
+        large = [&ZERO; 256];
+        &mut large
+    };
+    for (out, &idx) in active[..count].iter_mut().zip(&d.rows[d.begin..d.end]) {
+        *out = &rows[idx];
+    }
+    let pairs = active[..padded].as_chunks::<2>().0;
+    // Each pair is (--), (-+) or (++). Starting at d.begin indexes a
+    // compact sign table whose only transition is the midpoint at 128.
+    static SIGNS: [i16; 257] = {
+        let mut table = [0x0101; 257];
+        let mut i = 0;
+        while i < 127 {
+            table[i] = -1;
+            i += 1;
+        }
+        table[127] = 0x01ff;
+        table
+    };
+    let signs = &SIGNS[d.begin..d.begin + padded];
+    // Unsigned row data = original value + 128. Signed coefficients of ±1
+    // have pair sums in [-510,510], hence maddubs never saturates. Remove the
+    // combined offset once per lane, including the padded zero row.
+    let offset = (2 * removed as i16 - padded as i16) * 128;
+    // SAFETY: AVX2 is a compile-time requirement; every pointer in `pairs`
+    // addresses a live, aligned, 1024-byte Row, and tile offsets stay in bounds.
+    unsafe {
+        let bias = _mm256_set1_epi16(offset);
+        for j in (0..WIDTH).step_by(128) {
+            let mut block: [__m256i; 8] = std::array::from_fn(|k| {
+                _mm256_add_epi16(
+                    bias,
+                    _mm256_loadu_si256(seed.as_ptr().add(j + 16 * k).cast()),
+                )
+            });
+            for ([lhs, rhs], coeff) in pairs.iter().zip(signs.as_chunks::<2>().0) {
+                let sign = _mm256_set1_epi16(coeff[0]);
+                for k in 0..4 {
+                    let l = _mm256_load_si256(lhs.0.as_ptr().add(j + k * 32).cast());
+                    let r = _mm256_load_si256(rhs.0.as_ptr().add(j + k * 32).cast());
+                    block[k * 2] = _mm256_add_epi16(
+                        block[k * 2],
+                        _mm256_maddubs_epi16(_mm256_unpacklo_epi8(l, r), sign),
+                    );
+                    block[k * 2 + 1] = _mm256_add_epi16(
+                        block[k * 2 + 1],
+                        _mm256_maddubs_epi16(_mm256_unpackhi_epi8(l, r), sign),
+                    );
+                }
+            }
+            for (k, x) in block.iter().enumerate() {
+                _mm256_storeu_si256(a.as_mut_ptr().add(j + 16 * k).cast(), *x);
+            }
+        }
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+#[inline]
+pub(super) fn update(seed: &[i16; WIDTH], a: &mut [i16; WIDTH], rows: &[Row], d: &Delta) {
+    *a = *seed;
+    let add = &d.rows[128..d.end];
+    let sub = &d.rows[d.begin..128];
+    let pairs = add.len().min(sub.len());
+    for i in 0..pairs {
+        let plus = &rows[add[i]].0;
+        let minus = &rows[sub[i]].0;
+        for j in 0..WIDTH {
+            a[j] = a[j].wrapping_add(plus[j] as i16 - minus[j] as i16);
+        }
+    }
+    for &r in &add[pairs..] {
+        let plus = &rows[r].0;
+        for j in 0..WIDTH {
+            a[j] = a[j].wrapping_add(plus[j] as i16);
+        }
+    }
+    for &r in &sub[pairs..] {
+        let minus = &rows[r].0;
+        for j in 0..WIDTH {
+            a[j] = a[j].wrapping_sub(minus[j] as i16);
+        }
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+pub(super) fn dot(layer: &Affine, input: &[u8]) -> [i32; 32] {
+    let mut out = layer.bias;
+    for (xs, row) in input.as_chunks::<4>().0.iter().zip(&layer.weights) {
+        if *xs == [0; 4] {
+            continue;
+        }
+        for (v, w) in out.iter_mut().zip(row.0.as_chunks::<4>().0) {
+            for i in 0..4 {
+                *v = v.wrapping_add(xs[i] as i32 * w[i] as i32);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    not(target_feature = "avxvnni")
+))]
+#[inline]
+pub(super) fn dot(layer: &Affine, input: &[u8]) -> [i32; 32] {
+    use std::arch::x86_64::*;
+    // SAFETY: cfg gates the ISA; four unaligned 32-byte accesses cover each
+    // 128-byte row and the 32 i32 outputs, without reading padding.
+    unsafe {
+        let mut acc: [__m256i; 4] = std::mem::transmute(layer.bias);
+        let mut accumulate = |v: i32, row: &[i8; 128]| {
+            let x = _mm256_set1_epi32(v);
+            for (i, a) in acc.iter_mut().enumerate() {
+                let w = _mm256_loadu_si256(row.as_ptr().add(i * 32).cast());
+                *a = _mm256_add_epi32(
+                    *a,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(x, w), _mm256_set1_epi16(1)),
+                );
+            }
+        };
+        // First layer: gather nonzero groups eight at a time. Each lane is
+        // a positive i32 or zero because input bytes are at most 127.
+        if input.len() == WIDTH {
+            for (chunk, rows) in input
+                .as_chunks::<256>()
+                .0
+                .iter()
+                .zip(layer.weights.as_chunks::<64>().0)
+            {
+                let mut mask = 0u64;
+                for (j, bytes) in chunk.as_chunks::<32>().0.iter().enumerate() {
+                    let data = _mm256_loadu_si256(bytes.as_ptr().cast());
+                    let lanes = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(
+                        data,
+                        _mm256_setzero_si256(),
+                    )));
+                    mask |= (lanes as u64) << (8 * j);
+                }
+                while mask != 0 {
+                    let i = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    accumulate(i32::from_le_bytes(chunk.as_chunks::<4>().0[i]), &rows[i].0);
+                }
+            }
+        } else {
+            for (group, row) in input.as_chunks::<4>().0.iter().zip(&layer.weights) {
+                accumulate(i32::from_le_bytes(*group), &row.0);
+            }
+        }
+        std::mem::transmute::<[__m256i; 4], [i32; 32]>(acc)
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "avxvnni"
+))]
+#[inline]
+pub(super) fn dot(layer: &Affine, input: &[u8]) -> [i32; 32] {
+    use std::arch::x86_64::*;
+    // In-register index compaction: the low popcount(mask) bytes give the
+    // positions of all non-zero 4-byte groups inside a single AVX2 register.
+    static LUT: [u64; 256] = {
+        let mut table = [0; 256];
+        let mut i = 0;
+        while i < 256 {
+            let mut bits = i;
+            let mut shift = 0;
+            while bits != 0 {
+                table[i] |= (bits.trailing_zeros() as u64) << shift;
+                bits &= bits - 1;
+                shift += 8;
+            }
+            i += 1;
+        }
+        table
+    };
+    let groups = input.as_chunks::<4>().0;
+    assert_eq!(groups.len(), layer.weights.len());
+    // SAFETY: Each input vector and weight row is a complete fixed-sized
+    // slice. For block i, at most i*8 indices have already been emitted,
+    // leaving room for the 8-byte store even for a fully dense input.
+    unsafe {
+        let mut a: [__m256i; 4] = std::mem::transmute(layer.bias);
+        let mut b = [_mm256_setzero_si256(); 4];
+        let apply = |acc: &mut [__m256i; 4], i: usize| {
+            let x = _mm256_set1_epi32(i32::from_le_bytes(groups[i]));
+            let row = &layer.weights[i].0;
+            for (k, total) in acc.iter_mut().enumerate() {
+                *total = _mm256_dpbusd_avx_epi32(
+                    *total,
+                    x,
+                    _mm256_loadu_si256(row.as_ptr().add(32 * k).cast()),
+                );
+            }
+        };
+        if input.len() == WIDTH {
+            let mut indices = [0u8; 256];
+            let mut count = 0;
+            for (i, chunk) in input.as_chunks::<32>().0.iter().enumerate() {
+                let data = _mm256_loadu_si256(chunk.as_ptr().cast());
+                let mask = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(
+                    data,
+                    _mm256_setzero_si256(),
+                ))) as usize;
+                let packed = LUT[mask] + i as u64 * 0x0808080808080808;
+                indices
+                    .as_mut_ptr()
+                    .add(count)
+                    .cast::<u64>()
+                    .write_unaligned(packed);
+                count += mask.count_ones() as usize;
+            }
+            let (pairs, tail) = indices[..count].as_chunks::<2>();
+            for &[i, j] in pairs {
+                apply(&mut a, usize::from(i));
+                apply(&mut b, usize::from(j));
+            }
+            if let Some(&i) = tail.first() {
+                apply(&mut a, usize::from(i));
+            }
+        } else {
+            debug_assert_eq!(input.len(), 64);
+            for i in (0..16).step_by(2) {
+                apply(&mut a, i);
+                apply(&mut b, i + 1);
+            }
+        }
+        for k in 0..4 {
+            a[k] = _mm256_add_epi32(a[k], b[k]);
+        }
+        std::mem::transmute::<[__m256i; 4], [i32; 32]>(a)
+    }
+}

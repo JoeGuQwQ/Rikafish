@@ -1,0 +1,1 @@
+{"plan":"7fb646fe9d7aaf444e631da90acb78862f1a88cf653d22cc2929e18d8d92b478","pairs":1000,"wdl":{"win":146,"loss":827,"draw":1027},"reasons":{"mate":816,"repetition-or-rule60":935,"stalemate":151,"insufficient":55,"ply-limit":43},"faults":{},"pentanomial":[69,546,382,3,0],"elo":-123.22080737460573,"lower":-130.54457088547073,"upper":-115.80692618878932,"passed":false}

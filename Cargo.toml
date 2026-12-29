@@ -1,0 +1,16 @@
+[package]
+name = "rikafish"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Rust Xiangqi UCI engine with native Pikafish NNUE evaluation"
+
+[dependencies]
+ruzstd = "0.9.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.test]
+opt-level = 2
