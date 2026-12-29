@@ -65,7 +65,7 @@ fn free_memory_mb() -> Option<u64> {
             .lines()
             .find_map(|v| v.strip_prefix("MemAvailable:"))?;
         let available = line.split_whitespace().next()?.parse::<u64>().ok()?;
-        return Some(available >> 10);
+        Some(available >> 10)
     }
     #[cfg(not(target_os = "linux"))]
     None
