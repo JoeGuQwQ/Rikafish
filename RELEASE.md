@@ -7,6 +7,6 @@ Rikafish 是一个中国象棋 UCI 引擎，不带棋盘。第一次使用需要
 
 在象棋软件里添加 `Rikafish.exe` 或 `rikafish`，协议选 UCI。macOS、Linux 和 Termux 用户如遇权限问题，可以在解压目录运行 `chmod +x ./rikafish`。
 
-`SHA256SUMS.txt` 用于校验 ZIP。发布包使用通用指令集，未针对某台电脑调优。Windows ARM64 和 Android 版交叉编译，未在真机上验证。
+`SHA256SUMS.txt` 用于校验 ZIP。Windows ARM64、苹果 M 系列和 Android 版经过交叉编译和架构检查，未在对应设备上试跑。Linux ARMv7 版用 QEMU 做了启动和走法测试。
 
 [使用说明](https://github.com/JoeGuQwQ/Rikafish#readme) · [报告问题](https://github.com/JoeGuQwQ/Rikafish/issues)

@@ -73,7 +73,10 @@ def build(target):
                     '--target', target, '--target-dir', output], env=env, cwd=ROOT, check=True)
     name = 'Rikafish.exe' if 'windows' in target else 'rikafish'
     binary = output / target / 'release' / name.lower()
-    if 'android' not in target and target != 'aarch64-pc-windows-msvc':
+    if 'apple' in target:
+        arch = 'arm64' if target.startswith('aarch64') else 'x86_64'
+        subprocess.run(['lipo', binary, '-verify_arch', arch], check=True)
+    if 'android' not in target and target not in ('aarch64-pc-windows-msvc', 'aarch64-apple-darwin'):
         result = subprocess.run([*runner, binary], text=True, capture_output=True, timeout=60,
                                 input='uci\nposition startpos\ngo perft 3\nquit\n', check=True)
         if 'uciok' not in result.stdout or 'Nodes searched: 79666' not in result.stdout:
