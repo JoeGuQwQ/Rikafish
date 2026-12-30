@@ -1,6 +1,68 @@
 //! Game history, kept separate from search and the transposition table.
 use crate::{attacks::TABLES, board::*};
 pub const MATE: i32 = 32000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Repetition {
+    Asian,
+    Chinese,
+    Sky,
+    Computer,
+    Yitian,
+    AllowChase,
+    NoJudgement,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Draw {
+    None,
+    Black,
+    Red,
+    RepBlack,
+    RepRed,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Rules {
+    pub repetition: Repetition,
+    pub draw: Draw,
+    pub sixty: bool,
+    pub max_ply: u16,
+    pub threat_depth: u8,
+}
+impl Default for Rules {
+    fn default() -> Self {
+        Self {
+            repetition: Repetition::Asian,
+            draw: Draw::None,
+            sixty: true,
+            max_ply: 120,
+            threat_depth: 10,
+        }
+    }
+}
+impl Rules {
+    fn draw_score(self, side: usize, mate: i32, repetition: bool) -> i32 {
+        let winner = match self.draw {
+            Draw::Black => 1,
+            Draw::Red => 0,
+            Draw::RepBlack if repetition => 1,
+            Draw::RepRed if repetition => 0,
+            _ => return 0,
+        };
+        if winner == side { mate } else { -mate }
+    }
+    pub fn clock_limit(self) -> u16 {
+        if !self.sixty {
+            return u16::MAX;
+        }
+        match self.repetition {
+            // Yitian requires a manual claim. The two other platform rules
+            // use their own natural limit, not the configurable Asian one.
+            Repetition::Yitian => u16::MAX,
+            Repetition::Computer | Repetition::Sky => 120,
+            _ => self.max_ply,
+        }
+    }
+}
 #[derive(Clone)]
 pub struct History {
     states: Vec<(u64, Move, bool)>,
@@ -53,19 +115,38 @@ impl History {
             }
     }
     pub fn judge(&self, b: &Board, ply: usize) -> Option<i32> {
-        self.judge_search(b, ply, &mut 0)
+        // Preserve the threefold game adjudicator for library callers.
+        self.judge_search(
+            b,
+            ply,
+            &mut 0,
+            Rules {
+                repetition: Repetition::Computer,
+                ..Rules::default()
+            },
+        )
     }
     #[inline]
-    pub(crate) fn judge_search(&self, b: &Board, ply: usize, bound: &mut i32) -> Option<i32> {
+    pub(crate) fn judge_search(
+        &self,
+        b: &Board,
+        ply: usize,
+        bound: &mut i32,
+        rules: Rules,
+    ) -> Option<i32> {
         let mate = MATE - ply as i32;
         if self.states.len() - self.start >= 4
             && self.filter[slot(b.key)] != 0
-            && let Some(v) = self.repetition(b, ply, bound)
+            && let Some(v) = self.repetition(b, ply, bound, rules)
         {
             return Some(v);
         }
-        if b.clock >= 120 {
-            return Some(if has_moves(b) { 0 } else { -mate });
+        if rules.clock_limit() != u16::MAX && b.clock >= rules.clock_limit() {
+            return Some(if has_moves(b) {
+                rules.draw_score(b.side, mate, false)
+            } else {
+                -mate
+            });
         }
         if b.bb[P] | b.bb[P + 8] | b.bb[N] | b.bb[N + 8] | b.bb[R] | b.bb[R + 8] != 0 {
             return None;
@@ -74,7 +155,7 @@ impl History {
     }
     // A filter hit alone is not sufficient. Reverse the non-capturing moves
     // to verify the placement independently of the 64-bit position key.
-    fn repetition(&self, b: &Board, ply: usize, bound: &mut i32) -> Option<i32> {
+    fn repetition(&self, b: &Board, ply: usize, bound: &mut i32, rules: Rules) -> Option<i32> {
         let mate = MATE - ply as i32;
         let path = &self.states[self.start.max(self.states.len().saturating_sub(255))..];
         let n = path.len();
@@ -92,24 +173,37 @@ impl History {
                 continue;
             }
             repeats += 1;
-            if repeats < 2 && dist >= ply {
+            let rule = rules.repetition;
+            if rule == Repetition::Computer && repeats < 2 && dist >= ply {
                 continue;
             }
             let them = cycle.iter().step_by(2).all(|st| st.2);
             let us = cycle.iter().skip(1).step_by(2).all(|st| st.2);
-            let score = if us || them {
+            let score = if rule == Repetition::NoJudgement {
+                0
+            } else if us || them {
                 them as i32 - us as i32
+            } else if rule == Repetition::AllowChase {
+                0
+            } else if matches!(rule, Repetition::Chinese | Repetition::Sky) {
+                forcing_cycle(*b, cycle, rules.threat_depth)
             } else if cycle.iter().any(|st| st.2) {
                 0
             } else {
                 chase(*b, cycle)
             };
-            if score == 0 || repeats == 2 {
+            if score == 0 {
+                return Some(rules.draw_score(b.side, mate, true));
+            }
+            if rule == Repetition::Sky && dist >= ply {
+                continue;
+            }
+            if rule != Repetition::Computer || repeats == 2 {
                 return Some(score * mate);
             }
             *bound = score;
             if self.filter[slot(b.key)] <= 1 {
-                if b.clock < 120
+                if b.clock < rules.clock_limit()
                     && n > dist
                     && path[n - 1].0 == path[n - dist - 1].0
                     && (2..dist).all(|j| self.filter[slot(path[n - j].0)] <= 1)
@@ -186,6 +280,64 @@ pub fn has_moves(b: &Board) -> bool {
         }
     }
     false
+}
+
+// A threat is proved only if a checking sequence wins against every
+// evasion. Exhausting the work budget never counts as a proof.
+fn checking_mate(b: &Board, depth: u8, budget: &mut usize) -> bool {
+    if depth == 0 || *budget == 0 {
+        return false;
+    }
+    let mut won = false;
+    b.generate(false, |m| {
+        if won || *budget == 0 {
+            return;
+        }
+        *budget -= 1;
+        let child = b.child(m);
+        if !child.checked {
+            return;
+        }
+        let mut all = true;
+        child.generate(false, |reply| {
+            if all {
+                all = checking_mate(&child.child(reply), depth - 1, budget);
+            }
+        });
+        won = all;
+    });
+    won
+}
+
+fn forcing_cycle(mut b: Board, cycle: &[(u64, Move, bool)], depth: u8) -> i32 {
+    let side = b.side;
+    let mut forcing = [true; 2];
+    let ids = std::array::from_fn(|i| i);
+    let mut budgets = [512usize; 2];
+    for &(_, m, checked) in cycle.iter().rev() {
+        let c = 1 - b.side;
+        let after = b;
+        let (f, t) = (m.from(), m.to());
+        let p = b.at(t);
+        b.sq.swap(f, t);
+        b.bb[p] ^= bit(f) | bit(t);
+        b.colors[c] ^= bit(f) | bit(t);
+        b.side = c;
+        b.checked = checked;
+        // The hypothetical attacking side moves again. A check itself
+        // already counts; only non-checks require testing a new threat.
+        if forcing[c] && !after.checked {
+            let mut attack = after;
+            attack.side = c;
+            attack.checked = false;
+            forcing[c] = chased(after, c, &ids) & !chased(b, c, &ids) != 0
+                || checking_mate(&attack, depth, &mut budgets[c]);
+        }
+        if forcing == [false, false] {
+            return 0;
+        }
+    }
+    i32::from(forcing[1 - side]) - i32::from(forcing[side])
 }
 
 // Track a chased piece by identity, not by square. Captures cannot occur in a cycle.
@@ -331,6 +483,32 @@ mod tests {
             Some(1 - MATE)
         );
         assert!(Board::parse(&START.replace("0 1", "120 1")).is_err());
+    }
+    #[test]
+    fn option_rules() {
+        let mut b = Board::parse("3k5/9/9/n8/9/9/9/9/1R7/4K4 w - - 0 1").unwrap();
+        let mut h = History::default();
+        for s in ["b1a1", "a6b4", "a1b1", "b4a6"] {
+            let m = Move::parse(s).unwrap();
+            h.push(&b, m);
+            b.play(m);
+        }
+        let judge = |rules| h.judge_search(&b, 1, &mut 0, rules);
+        let mut rules = Rules::default();
+        assert_eq!(judge(rules), Some(1 - MATE));
+        rules.repetition = Repetition::Computer;
+        assert_eq!(judge(rules), None);
+        rules.repetition = Repetition::AllowChase;
+        assert_eq!(judge(rules), Some(0));
+        rules.draw = Draw::RepRed;
+        assert_eq!(judge(rules), Some(MATE - 1));
+        let empty = History::default();
+        rules.max_ply = 4;
+        assert_eq!(empty.judge_search(&b, 1, &mut 0, rules), Some(0));
+        rules.draw = Draw::Black;
+        assert_eq!(empty.judge_search(&b, 1, &mut 0, rules), Some(1 - MATE));
+        rules.sixty = false;
+        assert_eq!(empty.judge_search(&b, 1, &mut 0, rules), None);
     }
     #[test]
     fn long_check() {

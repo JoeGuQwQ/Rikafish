@@ -22,3 +22,14 @@ jobs:
       - run: cargo test --locked
         env:
           RUSTFLAGS: -C target-cpu=native
+      - name: Assemble architecture-specific kernels without cross-linkers
+        if: runner.os == 'Linux'
+        run: |
+          targets=(i686-unknown-linux-gnu armv7-unknown-linux-gnueabihf aarch64-unknown-linux-gnu
+                   loongarch64-unknown-linux-gnu riscv64gc-unknown-linux-gnu powerpc64-unknown-linux-gnu
+                   powerpc-unknown-linux-gnu)
+          rustup target add "${targets[@]}" wasm32-wasip1-threads
+          for target in "${targets[@]}"; do
+            cargo build --locked --lib --target "$target"
+          done
+          RUSTFLAGS='-C target-feature=+simd128,+relaxed-simd' cargo build --locked --lib --target wasm32-wasip1-threads

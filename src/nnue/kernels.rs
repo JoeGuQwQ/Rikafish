@@ -193,11 +193,21 @@ pub(super) fn update(seed: &[i16; WIDTH], a: &mut [i16; WIDTH], rows: &[Row], d:
 #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
 #[inline]
 pub(super) fn update(seed: &[i16; WIDTH], a: &mut [i16; WIDTH], rows: &[Row], d: &Delta) {
-    *a = *seed;
     let add = &d.rows[128..d.end];
     let sub = &d.rows[d.begin..128];
     let pairs = add.len().min(sub.len());
-    for i in 0..pairs {
+    // A move usually changes both sets. Fold the seed into the first pair
+    // instead of copying 2 KiB per perspective and immediately rewriting it.
+    if pairs == 0 {
+        *a = *seed;
+    } else {
+        let plus = &rows[add[0]].0;
+        let minus = &rows[sub[0]].0;
+        for j in 0..WIDTH {
+            a[j] = seed[j].wrapping_add(plus[j] as i16 - minus[j] as i16);
+        }
+    }
+    for i in 1..pairs {
         let plus = &rows[add[i]].0;
         let minus = &rows[sub[i]].0;
         for j in 0..WIDTH {
@@ -205,21 +215,43 @@ pub(super) fn update(seed: &[i16; WIDTH], a: &mut [i16; WIDTH], rows: &[Row], d:
         }
     }
     for &r in &add[pairs..] {
-        let plus = &rows[r].0;
-        for j in 0..WIDTH {
-            a[j] = a[j].wrapping_add(plus[j] as i16);
-        }
+        apply_single::<true>(a, &rows[r]);
     }
     for &r in &sub[pairs..] {
-        let minus = &rows[r].0;
-        for j in 0..WIDTH {
-            a[j] = a[j].wrapping_sub(minus[j] as i16);
-        }
+        apply_single::<false>(a, &rows[r]);
     }
 }
 
 #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-pub(super) fn dot(layer: &Affine, input: &[u8]) -> [i32; 32] {
+#[inline(always)]
+fn apply_single<const ADD: bool>(a: &mut [i16; WIDTH], row: &Row) {
+    #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+    const TILE: usize = 128;
+    #[cfg(not(all(target_arch = "aarch64", target_vendor = "apple")))]
+    const TILE: usize = WIDTH;
+    for start in (0..WIDTH).step_by(TILE) {
+        #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+        if let Some(next) = row.0.get(start + 2 * TILE) {
+            // SAFETY: PRFM is an AArch64 hint; next is inside this weight row.
+            unsafe {
+                std::arch::asm!("prfm pldl1keep, [{addr}]", addr = in(reg) next,
+                    options(readonly, nostack, preserves_flags));
+            }
+        }
+        for (sum, &w) in a[start..start + TILE]
+            .iter_mut()
+            .zip(&row.0[start..start + TILE])
+        {
+            *sum = if ADD {
+                sum.wrapping_add(i16::from(w))
+            } else {
+                sum.wrapping_sub(i16::from(w))
+            };
+        }
+    }
+}
+
+pub(super) fn dot_scalar(layer: &Affine, input: &[u8]) -> [i32; 32] {
     let mut out = layer.bias;
     for (xs, row) in input.as_chunks::<4>().0.iter().zip(&layer.weights) {
         if *xs == [0; 4] {
@@ -234,16 +266,38 @@ pub(super) fn dot(layer: &Affine, input: &[u8]) -> [i32; 32] {
     out
 }
 
-#[cfg(all(
-    target_arch = "x86_64",
-    target_feature = "avx2",
-    not(target_feature = "avxvnni")
-))]
-#[inline]
-pub(super) fn dot(layer: &Affine, input: &[u8]) -> [i32; 32] {
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "ssse3")]
+pub(super) unsafe fn dot_ssse3(layer: &Affine, input: &[u8]) -> [i32; 32] {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
-    // SAFETY: cfg gates the ISA; four unaligned 32-byte accesses cover each
-    // 128-byte row and the 32 i32 outputs, without reading padding.
+    // SAFETY: each group covers a full 128-byte row. As in AVX2, two
+    // products of a 7-bit activation and a signed byte always fit in i16.
+    unsafe {
+        let mut acc: [__m128i; 8] = std::mem::transmute(layer.bias);
+        for (group, row) in input.as_chunks::<4>().0.iter().zip(&layer.weights) {
+            if *group == [0; 4] {
+                continue;
+            }
+            let x = _mm_set1_epi32(i32::from_le_bytes(*group));
+            for (a, chunk) in acc.iter_mut().zip(row.0.as_chunks::<16>().0) {
+                let w = _mm_loadu_si128(chunk.as_ptr().cast());
+                let pairs = _mm_maddubs_epi16(x, w);
+                *a = _mm_add_epi32(*a, _mm_madd_epi16(pairs, _mm_set1_epi16(1)));
+            }
+        }
+        std::mem::transmute::<[__m128i; 8], [i32; 32]>(acc)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn dot_avx2(layer: &Affine, input: &[u8]) -> [i32; 32] {
+    use std::arch::x86_64::*;
+    // SAFETY: four unaligned 32-byte accesses cover each 128-byte row and
+    // the 32 i32 outputs. With inputs <= 127, paired products fit in i16.
     unsafe {
         let mut acc: [__m256i; 4] = std::mem::transmute(layer.bias);
         let mut accumulate = |v: i32, row: &[i8; 128]| {
@@ -289,13 +343,9 @@ pub(super) fn dot(layer: &Affine, input: &[u8]) -> [i32; 32] {
     }
 }
 
-#[cfg(all(
-    target_arch = "x86_64",
-    target_feature = "avx2",
-    target_feature = "avxvnni"
-))]
-#[inline]
-pub(super) fn dot(layer: &Affine, input: &[u8]) -> [i32; 32] {
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avxvnni")]
+pub(super) unsafe fn dot_vnni(layer: &Affine, input: &[u8]) -> [i32; 32] {
     use std::arch::x86_64::*;
     // In-register index compaction: the low popcount(mask) bytes give the
     // positions of all non-zero 4-byte groups inside a single AVX2 register.
@@ -369,5 +419,70 @@ pub(super) fn dot(layer: &Affine, input: &[u8]) -> [i32; 32] {
             a[k] = _mm256_add_epi32(a[k], b[k]);
         }
         std::mem::transmute::<[__m256i; 4], [i32; 32]>(a)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vnni")]
+pub(super) unsafe fn dot_vnni512(layer: &Affine, input: &[u8]) -> [i32; 32] {
+    use std::arch::x86_64::*;
+    // SAFETY: two 64-byte chunks cover all 32 outputs of each column.
+    unsafe {
+        let mut acc: [__m512i; 2] = std::mem::transmute(layer.bias);
+        for (group, row) in input.as_chunks::<4>().0.iter().zip(&layer.weights) {
+            if *group == [0; 4] {
+                continue;
+            }
+            let x = _mm512_set1_epi32(i32::from_le_bytes(*group));
+            for (a, chunk) in acc.iter_mut().zip(row.0.as_chunks::<64>().0) {
+                let w = _mm512_loadu_si512(chunk.as_ptr().cast());
+                *a = _mm512_dpbusd_epi32(*a, x, w);
+            }
+        }
+        std::mem::transmute::<[__m512i; 2], [i32; 32]>(acc)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn dot_neon(layer: &Affine, input: &[u8]) -> [i32; 32] {
+    use std::arch::aarch64::*;
+    // SAFETY: each chunk holds four groups; widening precedes summation.
+    unsafe {
+        let mut acc: [int32x4_t; 8] = std::mem::transmute(layer.bias);
+        for (group, row) in input.as_chunks::<4>().0.iter().zip(&layer.weights) {
+            if *group == [0; 4] {
+                continue;
+            }
+            let x = vreinterpret_s8_s32(vdup_n_s32(i32::from_ne_bytes(*group)));
+            for (a, chunk) in acc.iter_mut().zip(row.0.as_chunks::<16>().0) {
+                let w = vld1q_s8(chunk.as_ptr());
+                let lo = vpaddlq_s16(vmull_s8(x, vget_low_s8(w)));
+                let hi = vpaddlq_s16(vmull_s8(x, vget_high_s8(w)));
+                *a = vaddq_s32(*a, vpaddq_s32(lo, hi));
+            }
+        }
+        std::mem::transmute::<[int32x4_t; 8], [i32; 32]>(acc)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+pub(super) unsafe fn dot_arm(layer: &Affine, input: &[u8]) -> [i32; 32] {
+    use std::arch::aarch64::*;
+    // SAFETY: activations are 0..=127 so signed dot products are exact.
+    // Each 16-byte chunk provides four complete output groups.
+    unsafe {
+        let mut acc: [int32x4_t; 8] = std::mem::transmute(layer.bias);
+        for (group, row) in input.as_chunks::<4>().0.iter().zip(&layer.weights) {
+            if *group == [0; 4] {
+                continue;
+            }
+            let x = vreinterpretq_s8_s32(vdupq_n_s32(i32::from_ne_bytes(*group)));
+            for (a, chunk) in acc.iter_mut().zip(row.0.as_chunks::<16>().0) {
+                *a = vdotq_s32(*a, x, vld1q_s8(chunk.as_ptr()));
+            }
+        }
+        std::mem::transmute::<[int32x4_t; 8], [i32; 32]>(acc)
     }
 }

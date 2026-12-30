@@ -1,10 +1,10 @@
 mod diagnostics;
 use rikafish::{
     board::{Board, Move},
-    nnue::{Evaluator, Network, scale},
+    nnue::{Evaluator, Network, scale_with_rules as scale},
     numa::Policy,
     protocol::{self, OPTIONS},
-    rules::History,
+    rules::{Draw, History, Repetition, Rules},
     search::{self, Limits, Pool, Running},
     time::Clock,
     tt::Table,
@@ -30,12 +30,17 @@ struct Engine {
     clock: Clock,
     policy: Policy,
     pool: Pool,
-    wdl: bool,
+    rules: Rules,
+    skill: u8,
+    limit_strength: bool,
+    elo: u16,
+    score_type: search::ScoreType,
+    bounds: bool,
 }
 impl Engine {
     fn new() -> Self {
         let mut clock = Clock::default();
-        clock.overhead = 10;
+        clock.overhead = protocol::MOVE_OVERHEAD as u64;
         Self {
             b: Board::start(),
             history: History::default(),
@@ -48,7 +53,12 @@ impl Engine {
             clock,
             policy: Policy::default(),
             pool: Pool::default(),
-            wdl: false,
+            rules: Rules::default(),
+            skill: 20,
+            limit_strength: false,
+            elo: 1280,
+            score_type: search::ScoreType::Elo,
+            bounds: true,
         }
     }
     fn join(&mut self, stop: bool) -> Result<u64, String> {
@@ -83,6 +93,7 @@ impl Engine {
             "info string NNUE evaluation using {} (62083, 1024, 32, 32, 1)",
             path.display()
         );
+        uci_out!("info string NNUE SIMD (ns/forward): {}", net.simd_report());
         self.net = Some(net.clone());
         Ok(net)
     }
@@ -93,7 +104,7 @@ impl Engine {
             .unwrap_or(args.len());
         let mut b = match &args[..i] {
             ["startpos"] => Board::start(),
-            ["fen", fen @ ..] => Board::parse(&fen.join(" "))?,
+            ["fen", fen @ ..] => Board::parse_with_limit(&fen.join(" "), self.rules.clock_limit())?,
             _ => return Err("expected startpos or fen".into()),
         };
         let mut h = History::default();
@@ -120,6 +131,7 @@ impl Engine {
         let setting = protocol::setting(line)?;
         let v = setting.text;
         let n = setting.number;
+        let old_rules = self.rules;
         match setting.name {
             "Debug Log File" => {
                 protocol::log_file(v).map_err(|e| format!("Debug Log File: {e}"))?
@@ -148,7 +160,40 @@ impl Engine {
             }
             "Clear Hash" => self.clear(),
             "MultiPV" => self.multipv = n,
-            "UCI_ShowWDL" => self.wdl = v == "true",
+            "Skill Level" => self.skill = n as u8,
+            "UCI_LimitStrength" => self.limit_strength = v == "true",
+            "UCI_Elo" => self.elo = n as u16,
+            "LU_Output" => self.bounds = v == "true",
+            "ScoreType" => {
+                self.score_type = match v {
+                    "Raw" => search::ScoreType::Raw,
+                    "PawnValueNormalized" => search::ScoreType::Pawn,
+                    _ => search::ScoreType::Elo,
+                }
+            }
+            "Mate Threat Depth" => self.rules.threat_depth = n as u8,
+            "Rule60MaxPly" => self.rules.max_ply = n as u16,
+            "Sixty Move Rule" => self.rules.sixty = v == "true",
+            "Repetition Rule" => {
+                self.rules.repetition = match v {
+                    "ChineseRule" => Repetition::Chinese,
+                    "SkyRule" => Repetition::Sky,
+                    "ComputerRule" => Repetition::Computer,
+                    "YitianRule" => Repetition::Yitian,
+                    "AllowChase" => Repetition::AllowChase,
+                    "NoJudgement" => Repetition::NoJudgement,
+                    _ => Repetition::Asian,
+                }
+            }
+            "Draw Rule" => {
+                self.rules.draw = match v {
+                    "DrawAsBlackWin" => Draw::Black,
+                    "DrawAsRedWin" => Draw::Red,
+                    "DrawRepAsBlackWin" => Draw::RepBlack,
+                    "DrawRepAsRedWin" => Draw::RepRed,
+                    _ => Draw::None,
+                }
+            }
             "Ponder" => self.clock.ponder = v == "true",
             "Move Overhead" => self.clock.overhead = n as u64,
             "nodestime" => self.clock.set_rate(n as u64),
@@ -158,6 +203,10 @@ impl Engine {
                 self.clear();
             }
             _ => unreachable!("unregistered option"),
+        }
+        if old_rules != self.rules {
+            self.tt.clear();
+            self.pool.clear();
         }
         Ok(())
     }
@@ -186,7 +235,15 @@ impl Engine {
         let mut l = Limits {
             threads: self.threads,
             multipv: self.multipv,
-            wdl: self.wdl,
+            wdl: true,
+            bounds: self.bounds,
+            rules: self.rules,
+            score_type: self.score_type,
+            skill: if self.limit_strength {
+                Some(search::skill_from_elo(self.elo))
+            } else {
+                (self.skill < 20).then_some(f64::from(self.skill))
+            },
             ..Limits::default()
         };
         let net = self.network()?;
@@ -201,6 +258,9 @@ impl Engine {
     }
     fn bench(&mut self, args: &[&str]) -> Result<(), String> {
         let mut runner = Self::new();
+        runner.rules = self.rules;
+        runner.score_type = self.score_type;
+        runner.bounds = self.bounds;
         let arg = |i: usize, default: &str| args.get(i).copied().unwrap_or(default).to_owned();
         runner.option(&format!("setoption name Hash value {}", arg(0, "16")))?;
         runner.option(&format!("setoption name Threads value {}", arg(1, "1")))?;
@@ -234,7 +294,7 @@ impl Engine {
                 runner.option(fen)?;
                 continue;
             }
-            runner.b = Board::parse(fen)?;
+            runner.b = Board::parse_with_limit(fen, self.rules.clock_limit())?;
             uci_out!("info string bench position {}: {fen}", i + 1);
             match kind.as_str() {
                 "eval" => runner.command("eval")?,
@@ -269,7 +329,7 @@ impl Engine {
                     "id name Rikafish {}\nid author Rikafish contributors\n",
                     env!("CARGO_PKG_VERSION")
                 );
-                for (name, kind) in OPTIONS {
+                for &(name, kind) in OPTIONS.iter() {
                     uci_out!("option name {name} type {kind}");
                 }
                 uci_out!("uciok");
@@ -291,6 +351,13 @@ impl Engine {
             }
             "bench" => self.bench(args)?,
             "speedtest" => self.speedtest(args)?,
+            "simd" => {
+                if let Some(net) = &self.net {
+                    uci_out!("info string NNUE SIMD (ns/forward): {}", net.simd_report());
+                } else {
+                    self.network()?;
+                }
+            }
             "compiler" => uci_out!("{}", diagnostics::compiler()),
             "help" | "--help" | "license" | "--license" => diagnostics::help(),
             "flip" => {

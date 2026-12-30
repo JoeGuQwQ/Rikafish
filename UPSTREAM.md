@@ -6,6 +6,23 @@
 - [master-net](https://github.com/official-pikafish/Networks/releases/download/master-net/pikafish.nnue) 是可变地址。此次使用 50,308,806 字节的 Zstandard 文件，SHA-256 `071aefc0730e124876a97609a4a75624d62fa5d3155858c9646a1a8272e9e458`。`scripts/net.py` 在覆盖前校验；运行时允许通过 `EvalFile` 加载同架构的其他权重，不强制同一摘要。
 - `tests/positions.fen` 取自本次上游 `src/benchmark.cpp` 的 Defaults（Chinese Chess Perft Results）。`tests/reference.tsv` 按相同行序记录上游 perft(3) 总数及未缩放的 NNUE 内部值；`none` 意味着将军状态不作静态估值。
 
+## v0.1.2 增量对照
+
+[24d602e583645eec55e82eba0966fbc07856962f → b9efe77830495d2ebdba9a8bbfc13b865477cb34](https://github.com/official-pikafish/Pikafish/compare/24d602e583645eec55e82eba0966fbc07856962f...b9efe77830495d2ebdba9a8bbfc13b865477cb34) 共 10 个提交。以下是按行为移植的范围，不代表整个 C++ 仓库已合并。原有测试数据和权重基线不变。
+
+| 提交 | 处理及 Rust 对应位置 |
+| --- | --- |
+| `495b9310fdce` | 不适用。只改 MSYS2 的 GCC 链接并行度；本项目 `Cargo.toml` 使用 rustc ThinLTO，不经过该 Makefile。 |
+| `ae84705d3c61` | 不适用。上游 pyshbench 无法绑核时只警告一次；`scripts/speed.py` 的固定核对照要求绑核成功，不降级为无约束测速。 |
+| `b89273e385f8` | 已等价。`src/nnue/mod.rs` 的 `Network::read` 校验后直接构造网络，没有单行初始化包装。 |
+| `97d70186305a` | 已移植。`src/nnue/kernels.rs::apply_single` 在 Apple ARM64 的单行加减循环中提前两块预取权重，每块 128 字节，不跨行；PRFM 本身不依赖 DotProd。 |
+| `fd916a88b463` | 不适用。`src/tt.rs::Table::try_new` 用 Vec，不申请 Windows 大页权限，也没有需关闭的进程令牌。 |
+| `2ad59c460902` | 不适用。`scripts/speed.py` 不解析 Windows CACHE_DESCRIPTOR 或上游的 CPU 名称结构。 |
+| `d28c9fe605a8` | 不适用。`scripts/speed.py` 报中位数与几何平均比，不计算 pyshbench 的均值置信区间。 |
+| `6babf5cf685a` | 不采用。原版为 Linux x64 禁用 PIE；`scripts/package.py` 保持 Rust 平台默认的地址随机化支持，不将 C++ 链接参数套用到发布版。 |
+| `24f66dc6cc02` | 按用途移植。`src/search/ordering.rs::Correction::learn` 在奖励为零时跳过两次写入；普通截断奖励始终非零。`src/rules.rs::History` 已只压入键、走法和将军标记，无上游 StateInfo；`src/nnue/features.rs::Active` 改存紧凑快照，不再复制完整 Board。 |
+| `b9efe7783049` | 按用途移植。`src/nnue/features.rs::changed_squares` 直接比较棋子编号，x64 用 SSE2，其余用分块字比较；尾块重叠但不越界。保留 `src/board.rs` 的 90 格数组，不扩成 128 格。双方均重算时跳过旧局面扫描。 |
+
 ## 维护边界
 
 | 上游 | Rust | 回归标准 |
@@ -17,7 +34,7 @@
 | simd, layers | `src/nnue/kernels.rs` | 同一组测试分别运行通用构建、AVX2 和 AVX-VNNI 构建 |
 | search, movepick, history, tt | `src/search.rs`, `src/search/ordering.rs`, `src/tt.rs` | 分别测固定节点耗时、等时棋力和战术棋谱，不要求同一 PV |
 | timeman, thread, numa | `src/time.rs`, `src/search/pool.rs`, `src/numa.rs` | 双边时钟、节点时钟、并发停止、线程绑定和扩展性 |
-| uci, engine, benchmark | `src/main.rs`, `src/protocol.rs`, `src/diagnostics.rs` | `scripts/protocol_test.py` 比较 11 行选项及行为，`scripts/parity.py` 核对诊断和规则 |
+| uci, engine, benchmark | `src/main.rs`, `src/protocol.rs`, `src/diagnostics.rs` | `scripts/protocol_test.py` 对照 2026-09-25 普通版的 20 行选项，`tests/uci-20260925.txt` 保存 Windows x64 注册样本。GitHub master 的 11 项不是该版本的对照基准 |
 
 ## 验收版构建与复核
 

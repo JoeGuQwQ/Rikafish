@@ -1,10 +1,13 @@
 """Build one portable UCI executable or verify a complete release set."""
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import subprocess
 import tomllib
-from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
+
+import net
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = 'v' + tomllib.loads((ROOT / 'Cargo.toml').read_text(encoding='utf8'))['package']['version']
@@ -23,7 +26,7 @@ TARGETS = {
     'x86_64-linux-android': 'android-x86_64',
     'i686-linux-android': 'android-x86',
 }
-DOCS = ['LICENSE', 'AUTHORS', 'README.md', 'UPSTREAM.md', 'scripts/net.py']
+DOCS = ['LICENSE', 'NNUE-LICENSE.txt', 'AUTHORS', 'README.md', 'UPSTREAM.md', 'scripts/net.py']
 
 
 def archive(target):
@@ -33,8 +36,11 @@ def archive(target):
 def verify(target):
     name = 'Rikafish.exe' if 'windows' in target else 'rikafish'
     with ZipFile(archive(target)) as z:
-        if sorted(z.namelist()) != sorted([name, *DOCS]) or z.testzip():
+        if sorted(z.namelist()) != sorted([name, net.DEST.name, *DOCS]) or z.testzip():
             raise ValueError(f'Invalid archive: {target}')
+        with z.open(net.DEST.name) as weights:
+            if hashlib.file_digest(weights, 'sha256').hexdigest() != net.SHA256:
+                raise ValueError(f'Incorrect NNUE in {target}')
         data = z.read(name)
         arch = target.split('-')[0]
         if 'windows' in target:
@@ -54,6 +60,8 @@ def verify(target):
 
 
 def build(target):
+    if not net.DEST.is_file() or net.digest(net.DEST) != net.SHA256:
+        raise ValueError('Missing or incorrect pikafish.nnue; run python scripts/net.py first')
     env = os.environ.copy()
     for key in ('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS'):
         env.pop(key, None)
@@ -82,11 +90,18 @@ def build(target):
         if 'uciok' not in result.stdout or 'Nodes searched: 79666' not in result.stdout:
             raise RuntimeError(result.stdout)
         print('UCI and perft(3) OK')
+    package(target, binary)
+
+
+def package(target, binary):
+    name = 'Rikafish.exe' if 'windows' in target else 'rikafish'
     dest = archive(target)
     dest.parent.mkdir(exist_ok=True)
     with ZipFile(dest, 'w', ZIP_DEFLATED) as z:
         for item in DOCS:
             z.write(ROOT / item, item)
+        # The upstream network is already Zstandard-compressed.
+        z.write(net.DEST, net.DEST.name, compress_type=ZIP_STORED)
         entry = ZipInfo(name)
         entry.create_system = 3
         entry.external_attr = 0o100755 << 16

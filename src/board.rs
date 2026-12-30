@@ -28,7 +28,7 @@ pub fn valid(p: usize, s: usize) -> bool {
         K => y < 3 && (3..=5).contains(&x),
         A => matches!((x, y), (3 | 5, 0 | 2) | (4, 1)),
         B => matches!((x, y), (2 | 6, 0 | 4) | (0 | 4 | 8, 2)),
-        P => y >= 5 || y >= 3 && x % 2 == 0,
+        P => y >= 5 || y >= 3 && x.is_multiple_of(2),
         R | N | C => true,
         _ => false,
     }
@@ -112,6 +112,9 @@ impl Board {
         Self::parse(START).unwrap()
     }
     pub fn parse(fen: &str) -> Result<Self, String> {
+        Self::parse_with_limit(fen, 120)
+    }
+    pub fn parse_with_limit(fen: &str, limit: u16) -> Result<Self, String> {
         let mut fields = fen.split_whitespace();
         let ranks: Vec<_> = fields.next().unwrap_or("").split('/').collect();
         if ranks.len() != 10 {
@@ -127,7 +130,7 @@ impl Board {
             .map(|v| v.parse::<u32>().map_err(|_| "bad counter"));
         let clock = num.next().transpose()?.unwrap_or(0);
         let turn = num.next().transpose()?.unwrap_or(1).max(1);
-        if clock > 119 || turn > 100000 {
+        if clock >= u32::from(limit) || turn > 100000 {
             return Err("counter out of range".into());
         }
         let mut b = Self {
@@ -214,12 +217,15 @@ impl Board {
                 }
             })
             .collect();
-        Self::parse(&format!(
-            "{layout} {} - - {} {}",
-            if self.side == 0 { "b" } else { "w" },
-            self.clock,
-            1 + self.ply / 2
-        ))
+        Self::parse_with_limit(
+            &format!(
+                "{layout} {} - - {} {}",
+                if self.side == 0 { "b" } else { "w" },
+                self.clock,
+                1 + self.ply / 2
+            ),
+            u16::MAX,
+        )
     }
     pub fn diagram(&self, key: u64) -> String {
         use std::fmt::Write;
@@ -419,7 +425,7 @@ impl Board {
                 if self.checks[self.side] > 10 && self.checked {
                     self.checks[self.side] += 1;
                 } else {
-                    self.clock += 1;
+                    self.clock = self.clock.saturating_add(1);
                 }
             }
         }

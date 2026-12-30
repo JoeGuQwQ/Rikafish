@@ -1,7 +1,5 @@
 //! UCI diagnostics (no effect on the search hot path).
-use super::{
-    Arc, Board, Engine, Evaluator, History, Instant, Limits, Table, scale, search, uci_out,
-};
+use super::{Arc, Board, Engine, Evaluator, History, Instant, Limits, Table, scale, uci_out};
 use std::fmt::Write;
 
 pub fn compiler() -> String {
@@ -14,7 +12,7 @@ pub fn compiler() -> String {
 }
 pub fn help() {
     uci_out!(
-        "Rikafish is a Xiangqi engine for playing and analyzing via UCI.\nDerived from Pikafish and Stockfish. GNU GPLv3 or later; see LICENSE and AUTHORS.\nNetwork license: https://github.com/official-pikafish/Networks#nnue-license\nUse uci, isready, position startpos, go depth 10, stop, quit.\nDiagnostics: d, flip, eval, compiler, bench, speedtest. See README.md."
+        "Rikafish is a Xiangqi engine for playing and analyzing via UCI.\nDerived from Pikafish and Stockfish. GNU GPLv3 or later; see LICENSE and AUTHORS.\nNetwork license: https://github.com/official-pikafish/Networks#nnue-license\nUse uci, isready, position startpos, go depth 10, stop, quit.\nDiagnostics: d, flip, eval, compiler, simd, bench, speedtest. See README.md."
     );
 }
 impl Engine {
@@ -28,7 +26,7 @@ impl Engine {
         let raw = scores[index];
         let sign = 1 - 2 * self.b.side as i32;
         let side = if self.b.side == 0 { "White" } else { "Black" };
-        let cp = |v| search::cp(v, &self.b) as f64 / 100.;
+        let cp = |v| self.score_type.display(v, &self.b) as f64 / 100.;
         let border = "+------------+------------+";
         let mut text = format!(
             "\nNNUE network contributions (Normalized, {side} to move)\n{border}\n|   Bucket   | Evaluation |\n{border}\n"
@@ -49,7 +47,7 @@ impl Engine {
         uci_out!(
             "{text}{border}\n\nNNUE evaluation          {raw:+} (side to move, internal units)\nNNUE evaluation        {:+.2} (white side)\nFinal evaluation      {:+.2} (white side) [with scaled NNUE, ...]",
             cp(sign * raw),
-            cp(sign * scale(raw, &self.b))
+            cp(sign * scale(raw, &self.b, self.rules))
         );
         Ok(())
     }
@@ -66,9 +64,9 @@ impl Engine {
         let threads = param(
             0,
             std::thread::available_parallelism().map_or(1, usize::from),
-            1024,
+            *rikafish::protocol::MAX_THREADS,
         )?;
-        let mb = param(1, 128 * threads, 33554432)?;
+        let mb = param(1, 128 * threads, rikafish::protocol::MAX_HASH_MB)?;
         let seconds = param(2, 150, i32::MAX as usize / 1000)?;
         let net = self.network()?;
         let mut runner = Self::new();
@@ -104,6 +102,7 @@ impl Engine {
                     threads,
                     hard_limit: ((weight * f64::from(scale)) as u64).max(1),
                     silent: true,
+                    rules: self.rules,
                     ..Limits::default()
                 };
                 eprint!(

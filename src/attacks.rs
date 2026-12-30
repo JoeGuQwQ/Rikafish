@@ -7,6 +7,8 @@ pub static TABLES: LazyLock<Tables> = LazyLock::new(Tables::new);
 struct Leaper {
     mask: u128,
     legs: u64,
+    #[cfg(target_arch = "x86_64")]
+    pext: bool,
     targets: [u128; 16],
 }
 impl Leaper {
@@ -14,23 +16,20 @@ impl Leaper {
     fn index(&self, occ: u128) -> usize {
         let occ = occ & self.mask;
         let bits = occ as u64 | (occ >> 64) as u64;
-        #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
-        // SAFETY: compiled only for a BMI2 target.
-        unsafe {
-            core::arch::x86_64::_pext_u64(bits, self.legs) as usize
+        #[cfg(target_arch = "x86_64")]
+        if self.pext {
+            // SAFETY: enabled only after the BMI2 check in select_index.
+            return unsafe { core::arch::x86_64::_pext_u64(bits, self.legs) as usize };
         }
-        #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
-        {
-            let mut m = self.legs;
-            let mut i = 0;
-            let mut b = 1;
-            while m != 0 {
-                i |= b * usize::from(bits & m.isolate_lowest_one() != 0);
-                b *= 2;
-                m &= m - 1;
-            }
-            i
+        let mut m = self.legs;
+        let mut i = 0;
+        let mut b = 1;
+        while m != 0 {
+            i |= b * usize::from(bits & m.isolate_lowest_one() != 0);
+            b *= 2;
+            m &= m - 1;
         }
+        i
     }
     fn init(&mut self, paths: &[(usize, usize)]) {
         for &(leg, _) in paths {
@@ -60,6 +59,7 @@ pub struct Tables {
     horse: Vec<Leaper>,
     horse_to: Vec<Leaper>,
     elephant: Vec<Leaper>,
+    index_method: &'static str,
     pub influence: [u128; 90],
     pub lines: [u128; 90],
     // Potential sources affected by a change of occupancy or victim on a square.
@@ -94,6 +94,7 @@ impl Tables {
             horse: vec![Leaper::default(); 90],
             horse_to: vec![Leaper::default(); 90],
             elephant: vec![Leaper::default(); 90],
+            index_method: "portable",
             influence: [0; 90],
             lines: [0; 90],
             horse_sources: [0; 90],
@@ -145,7 +146,62 @@ impl Tables {
             a.horse_to[s].init(&paths[1]);
             a.elephant[s].init(&paths[2]);
         }
+        #[cfg(target_arch = "x86_64")]
+        a.select_index();
         a
+    }
+    pub fn index_method(&self) -> &'static str {
+        self.index_method
+    }
+    #[cfg(target_arch = "x86_64")]
+    fn select_index(&mut self) {
+        use std::{hint::black_box, time::Instant};
+        if !std::is_x86_feature_detected!("bmi2") {
+            return;
+        }
+        // PEXT can be microcoded. Compare real horse/elephant table lookups,
+        // independently of the neural network and before publishing TABLES.
+        let mut times = [[0u128; 3]; 2];
+        for (round, first) in [0, 1, 0].into_iter().enumerate() {
+            for choice in [first, 1 - first] {
+                for piece in self
+                    .horse
+                    .iter_mut()
+                    .chain(&mut self.horse_to)
+                    .chain(&mut self.elephant)
+                {
+                    piece.pext = choice == 1;
+                }
+                let start = Instant::now();
+                for i in 1..=32u128 {
+                    let occ = black_box(i * 0x4e25_8811_45a2_c901_1234_5678);
+                    for piece in self
+                        .horse
+                        .iter()
+                        .chain(&self.horse_to)
+                        .chain(&self.elephant)
+                    {
+                        black_box(piece.get(occ));
+                    }
+                }
+                times[choice][round] = start.elapsed().as_nanos();
+            }
+        }
+        for samples in &mut times {
+            samples.sort_unstable();
+        }
+        let pext = times[1][1] < times[0][1];
+        for piece in self
+            .horse
+            .iter_mut()
+            .chain(&mut self.horse_to)
+            .chain(&mut self.elephant)
+        {
+            piece.pext = pext;
+        }
+        if pext {
+            self.index_method = "BMI2-PEXT";
+        }
     }
     #[inline]
     pub fn affected_sources(&self, b: &Board, s: usize) -> u128 {

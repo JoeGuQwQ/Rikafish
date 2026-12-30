@@ -1,0 +1,20 @@
+Pikafish NNUE — pikafish.nnue
+
+Source: https://github.com/official-pikafish/Networks/releases/download/master-net/pikafish.nnue
+License: https://github.com/official-pikafish/Networks#nnue-license
+
+The included weight file is separate from the GPL-licensed Rikafish code.
+以下许可适用于随包提供的权重文件，不属于引擎源码的 GPL 许可范围。
+使用权重即视为同意其许可。仅限合法用途，未经许可不得商用。
+
+NNUE-License
+
+Any usage of the Pikafish weights constitutes agreement to this License.
+
+The weights file (pikafish.nnue) released with the Pikafish and the weights file further derived from them are:
+1. Only for legal use, any consequences caused by any use beyond the legal scope (e.g. online cheating) shall be borne by the user.
+2. No commercial use without permission.
+
+The use of nnue weights for commercial purposes by these individuals and organizations (https://pikafish.org/list.html) is permitted.
+
+However, the weights we train for the xiangqi variant of the Fairy-Stockfish (https://github.com/fairy-stockfish/Fairy-Stockfish) are licensed under CC0 license (https://github.com/official-stockfish/networks/blob/master/LICENSE). Even though they are derived from the Pikafish training data and follow the same training procedure, they are not constrained by this license.

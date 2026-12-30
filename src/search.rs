@@ -1,19 +1,19 @@
 //! Iterative-deepening PVS. Each worker owns its histories and evaluation cache.
 mod ordering;
 mod pool;
-use crate::uci_out;
+use crate::{AtomicU64, uci_out};
 use crate::{
     attacks::TABLES,
     board::*,
-    nnue::{Evaluator, Network, scale},
-    rules::{History, MATE, has_moves},
+    nnue::{Evaluator, Network, scale_with_rules as scale},
+    rules::{History, MATE, Rules, has_moves},
     tt::*,
 };
 use ordering::{Correction, Histories, Picker};
 pub use pool::{Pool, Running};
 use pool::{ResultLine, State};
 use std::{
-    sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
     time::Instant,
 };
 const MAX: usize = 247;
@@ -30,6 +30,53 @@ fn reduction(depth: i32, rank: usize, improving: bool) -> i32 {
     let base = logarithms[depth.min(255) as usize] * logarithms[rank];
     base + if improving { 0 } else { base * 165 / 512 } + 1931
 }
+#[derive(Default, Clone, Copy)]
+pub enum ScoreType {
+    #[default]
+    Elo,
+    Pawn,
+    Raw,
+}
+
+// Interpolate the anchor levels documented for the standard Pikafish UI.
+// They are difficulty settings, not a measured rating for Rikafish.
+pub fn skill_from_elo(elo: u16) -> f64 {
+    let anchors = [
+        (1280, 0.),
+        (1777, 4.),
+        (2268, 7.),
+        (2568, 10.),
+        (2850, 13.),
+        (3133, 19.),
+    ];
+    let elo = elo.clamp(1280, 3133);
+    for &[(lo, a), (hi, b)] in anchors.array_windows() {
+        if elo <= hi {
+            return a + (b - a) * f64::from(elo - lo) / f64::from(hi - lo);
+        }
+    }
+    19.
+}
+
+// Weaker levels tolerate larger score gaps. Only the final move is sampled;
+// the principal variation and the reported scores remain the real analysis.
+fn skill_pick(lines: &[(i32, Vec<Move>)], level: f64) -> usize {
+    use std::hash::{BuildHasher, RandomState};
+    let random = RandomState::new();
+    let temperature = 6. + 1.5 * (20. - level).powi(2);
+    let best = lines.iter().map(|line| line.0).max().unwrap();
+    let weight = |score: i32| (f64::from(score - best) / temperature).exp();
+    let mut ticket = random.hash_one(lines[0].1[0].0) as f64 / u64::MAX as f64
+        * lines.iter().map(|line| weight(line.0)).sum::<f64>();
+    for (i, line) in lines.iter().enumerate() {
+        ticket -= weight(line.0);
+        if ticket <= 0. {
+            return i;
+        }
+    }
+    0
+}
+
 #[derive(Default)]
 pub struct Limits {
     pub depth: usize,
@@ -45,6 +92,10 @@ pub struct Limits {
     pub moves: Option<Vec<Move>>,
     pub infinite: bool,
     pub wdl: bool,
+    pub rules: Rules,
+    pub bounds: bool,
+    pub score_type: ScoreType,
+    pub skill: Option<f64>,
 }
 #[repr(align(64))]
 struct NodeCounter(AtomicU64);
@@ -126,7 +177,7 @@ struct Worker<'a> {
     static_evals: [i32; MAX],
     pending: u64,
     seldepth: usize,
-    root_moves: Vec<Move>,
+    root_moves: &'a [(Move, bool)],
     excluded: Vec<Move>,
     root_best: Move,
     root_depth: usize,
@@ -172,6 +223,13 @@ fn see(b: &Board, m: Move, threshold: i32) -> bool {
         c ^= 1;
     }
 }
+fn forced_reply(checked: &Board) -> bool {
+    debug_assert!(checked.checked);
+    let mut replies = 0;
+    checked.generate(false, |_| replies += 1);
+    replies == 1
+}
+
 #[inline]
 fn tt_key(b: &Board) -> u64 {
     // Share entries near the start of the no-capture window. Age the
@@ -188,7 +246,7 @@ impl<'a> Worker<'a> {
         s: &'a Shared<'a>,
         id: usize,
         history: History,
-        moves: Vec<Move>,
+        moves: &'a [(Move, bool)],
         state: &'a mut State,
     ) -> Self {
         Self {
@@ -235,9 +293,39 @@ impl<'a> Worker<'a> {
         }
         c.stop.load(Relaxed)
     }
+    fn report(&self, b: &Board, rank: usize, score: i32, bound: &str) {
+        let ms = self.s.elapsed().max(1);
+        let nodes = self.s.control.nodes() + self.pending;
+        let limits = self.s.limits;
+        let wdl = if limits.wdl {
+            format!(" wdl {}", wdl(score, b))
+        } else {
+            String::new()
+        };
+        // A failed-low search need not produce a new PV. In that case
+        // display only the previous root move, never stale child moves.
+        let line = if self.len[0] == 0 {
+            std::slice::from_ref(&self.root_best)
+        } else {
+            &self.pv[0][..self.len[0]]
+        };
+        let pv = line
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" ");
+        uci_out!(
+            "info depth {} seldepth {} multipv {rank} score {}{bound}{wdl} nodes {nodes} nps {} hashfull {} tbhits 0 time {ms} pv {pv}",
+            self.root_depth,
+            self.seldepth,
+            format_score(score, b, limits.score_type),
+            nodes * 1000 / ms,
+            self.s.tt.hashfull()
+        );
+    }
     fn run(&mut self, b: &Board) -> ResultLine {
         let limits = self.s.limits;
-        let mut best = vec![self.root_moves[0]];
+        let mut best = vec![self.root_moves[0].0];
         let mut last = 0;
         let mut stable = 0;
         let mut completed = 0;
@@ -249,19 +337,32 @@ impl<'a> Worker<'a> {
         } else {
             limits.depth.min(MAX - 2)
         };
+        let skill = limits
+            .skill
+            .filter(|_| self.id == 0 && self.root_moves.len() > 1);
+        let mut choices = Vec::new();
+        let mut sampled = None;
         let lines = if self.id == 0 {
-            limits.multipv.max(1).min(self.root_moves.len())
+            limits
+                .multipv
+                .max(if skill.is_some() { 4 } else { 1 })
+                .min(self.root_moves.len())
         } else {
             1
         };
         'deepen: for depth in 1..=depth_limit {
             // Stagger helper iterations so workers do not simply replicate
             // the leading thread's principal variation.
-            if self.id > 0 && depth >= 5 && (depth + self.id * 3) % 7 == 0 && depth != depth_limit {
+            if self.id > 0
+                && depth >= 5
+                && (depth + self.id * 3).is_multiple_of(7)
+                && depth != depth_limit
+            {
                 continue;
             }
             self.root_depth = depth;
             self.excluded.clear();
+            choices.clear();
             self.seldepth = 0;
             for rank in 1..=lines {
                 // Center on the smoothed root score and expand only the side
@@ -286,6 +387,23 @@ impl<'a> Worker<'a> {
                     }
                     if score > a && score < z {
                         break;
+                    }
+                    if self.id == 0
+                        && limits.bounds
+                        && !limits.silent
+                        && limits.multipv == 1
+                        && (self.len[0] != 0 || self.root_best.0 != 0)
+                    {
+                        self.report(
+                            b,
+                            rank,
+                            score,
+                            if score <= a {
+                                " upperbound"
+                            } else {
+                                " lowerbound"
+                            },
+                        );
                     }
                     if score <= a {
                         z = a;
@@ -324,26 +442,16 @@ impl<'a> Worker<'a> {
                     completed_sel = self.seldepth;
                     self.root_best = best[0];
                 }
-                if self.id == 0 && !limits.silent {
-                    let ms = self.s.elapsed().max(1);
-                    let nodes = self.s.control.nodes() + self.pending;
-                    let wdl = if limits.wdl {
-                        format!(" wdl {}", wdl(score, b))
-                    } else {
-                        String::new()
-                    };
-                    uci_out!(
-                        "info depth {depth} seldepth {} multipv {rank} score {}{wdl} nodes {nodes} nps {} hashfull {} tbhits 0 time {ms} pv {}",
-                        self.seldepth,
-                        format_score(score, b),
-                        nodes * 1000 / ms,
-                        self.s.tt.hashfull(),
-                        line.iter()
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    );
+                if skill.is_some() && rank <= 4 {
+                    choices.push((score, line.to_vec()));
                 }
+                if self.id == 0 && !limits.silent && rank <= limits.multipv.max(1) {
+                    self.report(b, rank, score, "");
+                }
+            }
+            if let Some(level) = skill {
+                let i = skill_pick(&choices, level);
+                sampled = Some(choices.swap_remove(i));
             }
             if self.id == 0 {
                 let factor = if self.root_moves.len() == 1 {
@@ -374,6 +482,10 @@ impl<'a> Worker<'a> {
             }
         }
         self.flush();
+        if let Some((score, line)) = sampled {
+            last = score;
+            best = line;
+        }
         ResultLine {
             line: best,
             depth: completed,
@@ -419,7 +531,10 @@ impl<'a> Worker<'a> {
         let check = b.checked;
         if !root {
             let mut bound = 0;
-            if let Some(v) = self.history.judge_search(b, ply, &mut bound) {
+            if let Some(v) = self
+                .history
+                .judge_search(b, ply, &mut bound, self.s.limits.rules)
+            {
                 return v;
             }
             if bound > 0 {
@@ -438,7 +553,7 @@ impl<'a> Worker<'a> {
             return if check {
                 0
             } else {
-                self.eval.score(b, self.s.net, ply)
+                scale(self.eval.raw_at(b, self.s.net, ply), b, self.s.limits.rules)
             };
         }
         let original = alpha;
@@ -458,7 +573,7 @@ impl<'a> Worker<'a> {
             raw = e.eval;
             if !pv
                 && normal
-                && b.clock < 116
+                && b.clock < self.s.limits.rules.clock_limit().saturating_sub(4)
                 && e.depth as i32 >= depth
                 && (e.value >= beta && e.bound & LOWER != 0
                     || e.value < beta && e.bound & UPPER != 0)
@@ -495,7 +610,8 @@ impl<'a> Worker<'a> {
                     );
                 }
             }
-            eval = (scale(raw, b) + correction.value(self.stats)).clamp(-31000, 31000);
+            eval = (scale(raw, b, self.s.limits.rules) + correction.value(self.stats))
+                .clamp(-31000, 31000);
         }
         self.static_evals[ply] = eval;
         let improving = !check && ply >= 2 && eval > self.static_evals[ply - 2];
@@ -684,14 +800,15 @@ impl<'a> Worker<'a> {
         let picker = &mut self.pickers[ply];
         picker.begin(b, tt_move, q);
         if root {
-            picker.root(b, &self.root_moves, &self.excluded, self.stats, self.id);
+            picker.root(b, self.root_moves, &self.excluded, self.stats, self.id);
         }
-        let mut tried = [Move(0); 160];
         let can_prune = !root
             && !check
             && !pv
             && !q
             && (b.bb[8 * b.side + R] | b.bb[8 * b.side + C] | b.bb[8 * b.side + N]) != 0;
+        let quiet_limit = (3 + depth * depth) as usize / (2 - usize::from(improving));
+        let tt_capture = tt_move.0 != 0 && b.at(tt_move.to()) != 0;
         let mut searched = 0;
         let mut considered = 0;
         while let Some((order, m)) = self.pickers[ply].next(b, prev, ply, q, self.stats) {
@@ -734,9 +851,7 @@ impl<'a> Worker<'a> {
             if searched > 0 && can_prune && !next.checked && best > -31000 {
                 if quiet
                     && order < 7000
-                    && (depth <= 7
-                        && searched >= (3 + depth * depth) as usize / (2 - usize::from(improving))
-                        || depth <= 3 && eval + 132 * depth + 170 <= alpha)
+                    && (searched >= quiet_limit || depth <= 3 && eval + 132 * depth + 170 <= alpha)
                 {
                     self.pickers[ply].skip_quiets();
                     continue;
@@ -760,8 +875,11 @@ impl<'a> Worker<'a> {
             let h = self.history.push(b, m);
             let extension = if m == tt_move && singular != 0 {
                 singular
-            } else if !q && next.checked && ply < 2 * self.root_depth && see(b, m, -60) {
-                1
+            } else if !q && next.checked && ply < 2 * self.root_depth {
+                // A sacrifice with only one legal reply can be more forcing
+                // than a safe check. Pay for the evasion count only near the
+                // PV root and only when the exchange test would reject it.
+                i32::from(see(b, m, -60) || (pv && ply < self.root_depth && forced_reply(&next)))
             } else {
                 0
             };
@@ -789,7 +907,7 @@ impl<'a> Worker<'a> {
                         - 1536 * i32::from(pv)
                         - 1024 * i32::from(root)
                         - history
-                        + 700 * i32::from(tt_move.0 != 0 && b.at(tt_move.to()) != 0);
+                        + 700 * i32::from(tt_capture);
                     (r / 1024).clamp(0, d - 1)
                 } else {
                     0
@@ -806,14 +924,16 @@ impl<'a> Worker<'a> {
             if self.s.control.stop.load(Relaxed) {
                 return 0;
             }
-            if !LEAF {
-                tried[searched] = m;
+            if !q {
+                self.pickers[ply].tried[searched] = m;
             }
             searched += 1;
+            // While picking quiets, keep the high-priority prefix (killers,
+            // safe escapes and counter-moves). The first low-ranked quiet
+            // above stops the rest. Don't generate a fresh list at depth 1
+            // if captures alone have already consumed the move budget.
             if value > -31000
-                && ((q && check)
-                    || (can_prune
-                        && searched >= (3 + depth * depth) as usize / (2 - usize::from(improving))))
+                && ((q && check) || (can_prune && depth == 1 && !quiet && searched >= quiet_limit))
             {
                 self.pickers[ply].skip_quiets();
             }
@@ -829,10 +949,21 @@ impl<'a> Worker<'a> {
                         let (head, tail) = self.pv.split_at_mut(ply + 1);
                         head[ply][1..=len].copy_from_slice(&tail[0][..len]);
                     }
+                    // No legal move can improve on mate in one. The normal
+                    // child search has already applied repetition/draw rules.
+                    if root && best == MATE - 1 {
+                        break;
+                    }
                     if alpha >= beta {
                         if !q {
-                            self.stats
-                                .cutoff(b, m, prev, ply, depth, &tried[..searched - 1]);
+                            self.stats.cutoff(
+                                b,
+                                m,
+                                prev,
+                                ply,
+                                depth,
+                                &self.pickers[ply].tried[..searched - 1],
+                            );
                         }
                         break;
                     }
@@ -898,7 +1029,22 @@ fn wdl(v: i32, b: &Board) -> String {
     let (w, l) = (win(v), win(-v));
     format!("{} {} {}", w, 1000 - w - l, l)
 }
-fn format_score(v: i32, b: &Board) -> String {
+impl ScoreType {
+    pub fn display(self, v: i32, b: &Board) -> i32 {
+        match self {
+            Self::Raw => v,
+            Self::Pawn => v * 100 / VALUE[P],
+            Self::Elo => {
+                let (a, d) = params(b);
+                let win = |x: f64| 1. / (1. + ((a - x) / d).exp());
+                let expected = (1. + win(f64::from(v)) - win(-f64::from(v))) * 0.5;
+                let p = expected.clamp(1e-15, 1. - 1e-15);
+                (400. * (p / (1. - p)).log10()).round() as i32
+            }
+        }
+    }
+}
+fn format_score(v: i32, b: &Board, kind: ScoreType) -> String {
     if v.abs() > 31000 {
         format!(
             "mate {}",
@@ -909,6 +1055,6 @@ fn format_score(v: i32, b: &Board) -> String {
             }
         )
     } else {
-        format!("cp {}", cp(v, b))
+        format!("cp {}", kind.display(v, b))
     }
 }

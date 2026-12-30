@@ -42,7 +42,7 @@ struct Job {
     root: Board,
     history: History,
     limits: Limits,
-    moves: Vec<Move>,
+    moves: Vec<(Move, bool)>,
     control: Arc<Control>,
     net: Arc<Network>,
     tt: Arc<Table>,
@@ -158,6 +158,11 @@ impl Pool {
         if moves.is_empty() {
             root.generate(false, |m| moves.push(m));
         }
+        // Compute check flags once, shared by all threads and iterations.
+        let moves = moves
+            .into_iter()
+            .map(|m| (m, root.child(m).checked))
+            .collect();
         tt.new_search();
         let job = Arc::new(Job {
             root,
@@ -217,7 +222,7 @@ fn run(job: &Job, id: usize, role: Role, state: &mut State) {
         }
         return;
     }
-    let mut worker = Worker::new(&s, id, job.history.clone(), job.moves.clone(), state);
+    let mut worker = Worker::new(&s, id, job.history.clone(), &job.moves, state);
     let result = worker.run(b);
     match role {
         Role::Helper(tx) => {
@@ -233,7 +238,11 @@ fn run(job: &Job, id: usize, role: Role, state: &mut State) {
                 let _ = done.send(());
                 return;
             }
-            let pick = if limits.multipv <= 1 && limits.depth == 0 && limits.mate == 0 {
+            let pick = if limits.skill.is_none()
+                && limits.multipv <= 1
+                && limits.depth == 0
+                && limits.mate == 0
+            {
                 choose(&results)
             } else {
                 0
@@ -252,7 +261,7 @@ fn run(job: &Job, id: usize, role: Role, state: &mut State) {
                     "info depth {} seldepth {} multipv 1 score {}{w} nodes {nodes} nps {nps} hashfull {} tbhits 0 time {ms} pv {}",
                     chosen.depth,
                     chosen.seldepth,
-                    format_score(chosen.score, b),
+                    format_score(chosen.score, b, limits.score_type),
                     job.tt.hashfull(),
                     chosen
                         .line

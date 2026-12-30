@@ -1,6 +1,6 @@
 //! Four entries per cache line. A torn concurrent read fails the key check.
-use crate::board::Move;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use crate::{AtomicU64, board::Move};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 pub const LOWER: u8 = 1;
 pub const UPPER: u8 = 2;
 pub const EXACT: u8 = 3;

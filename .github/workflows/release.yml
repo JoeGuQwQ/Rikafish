@@ -8,7 +8,27 @@ permissions:
   contents: read
 
 jobs:
+  network:
+    name: Fetch and verify pinned NNUE
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python scripts/net.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pinned-network
+          path: pikafish.nnue
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
   build:
+    needs: network
     name: Build ${{ matrix.target }}
     strategy:
       fail-fast: false
@@ -46,6 +66,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user
+      - uses: actions/download-artifact@v4
+        with:
+          name: pinned-network
       - run: python scripts/package.py ${{ matrix.target }}
         env:
           RUSTUP_TOOLCHAIN: stable
@@ -54,6 +77,7 @@ jobs:
           name: package-${{ matrix.target }}
           path: dist/*.zip
           if-no-files-found: error
+          compression-level: 0
 
   publish:
     needs: build

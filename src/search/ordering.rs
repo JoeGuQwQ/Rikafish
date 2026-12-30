@@ -30,7 +30,7 @@ pub(super) struct Histories {
     continuation: Vec<i16>,
     captures: Vec<i16>,
     correction: Vec<i16>,
-    counter: Vec<Move>,
+    counter: Vec<[Move; 2]>,
     killers: [[Move; 2]; MAX],
 }
 impl Default for Histories {
@@ -40,7 +40,7 @@ impl Default for Histories {
             continuation: vec![0; 90 * PIECE_SQUARES],
             captures: vec![0; PIECE_SQUARES * 8],
             correction: vec![0; CORR_SIZE * 4],
-            counter: vec![Move(0); 16384],
+            counter: vec![[Move(0); 2]; 16384],
             killers: [[Move(0); 2]; MAX],
         }
     }
@@ -67,6 +67,9 @@ impl Correction {
     }
     pub fn learn(self, h: &mut Histories, diff: i32, depth: i32) {
         let bonus = (diff * (depth + 1) / 4).clamp(-640, 640);
+        if bonus == 0 {
+            return;
+        }
         for i in self.0 {
             update(&mut h.correction[i], bonus);
         }
@@ -82,8 +85,13 @@ impl Histories {
             v += 14000;
         } else if m == self.killers[ply][1] {
             v += 10000;
-        } else if prev.0 != 0 && self.counter[usize::from(prev.0)] == m {
-            v += 7000;
+        } else if prev.0 != 0 {
+            let [recent, alternative] = self.counter[usize::from(prev.0)];
+            if m == recent {
+                v += 7000;
+            } else if m == alternative {
+                v += 3500;
+            }
         }
         v
     }
@@ -119,7 +127,10 @@ impl Histories {
                 self.killers[ply] = [m, self.killers[ply][0]];
             }
             if prev.0 != 0 {
-                self.counter[usize::from(prev.0)] = m;
+                let replies = &mut self.counter[usize::from(prev.0)];
+                if replies[0] != m {
+                    *replies = [m, replies[0]];
+                }
             }
         }
         let bonus = (140 * depth + 20 * depth * depth).min(1900);
@@ -148,6 +159,9 @@ pub(super) struct Picker {
     // Deferred losing captures grow from the end, so they survive quiet generation.
     moves: [Move; CAPACITY],
     priorities: [i32; CAPACITY],
+    // Per-worker, per-ply scratch. Only the prefix written during this
+    // move loop is read at a cutoff; no need to zero 320 bytes per node.
+    pub(super) tried: [Move; CAPACITY],
     count: usize,
     bad: usize,
     skip: bool,
@@ -159,6 +173,7 @@ impl Default for Picker {
             hash: Move(0),
             moves: [Move(0); CAPACITY],
             priorities: [i32::MIN; CAPACITY],
+            tried: [Move(0); CAPACITY],
             count: 0,
             bad: 0,
             skip: false,
@@ -178,9 +193,16 @@ impl Picker {
             Move(0)
         };
     }
-    pub fn root(&mut self, b: &Board, roots: &[Move], excluded: &[Move], h: &Histories, id: usize) {
+    pub fn root(
+        &mut self,
+        b: &Board,
+        roots: &[(Move, bool)],
+        excluded: &[Move],
+        h: &Histories,
+        id: usize,
+    ) {
         self.stage = Stage::End;
-        for &m in roots {
+        for &(m, gives_check) in roots {
             if excluded.contains(&m) {
                 continue;
             }
@@ -196,7 +218,9 @@ impl Picker {
             } else {
                 ((usize::from(m.0) * 997 + id * 73) % 257) as i32
             };
-            self.push(score + jitter, m);
+            // At the root include discovered checks, not just direct attacks
+            // from the destination. Keep the hash move and good captures first.
+            self.push(score + jitter + 16000 * i32::from(gives_check), m);
         }
     }
     #[inline]
@@ -251,11 +275,30 @@ impl Picker {
         checks[C] = a.attacks(C, king, occ);
         checks[N] = a.horses_to(king, occ);
         checks[P] = a.pawns_to(king, b.side);
+        // Only consider new direct attacks by the last mover. A null move
+        // or a check evasion has no ordinary quiet-pruning problem.
+        let mut threatened = 0;
+        if prev.0 != 0 && !b.checked {
+            let us = b.side * 8;
+            let attacker = b.at(prev.to());
+            let value = VALUE[attacker & 7];
+            if value < VALUE[R] {
+                let mut valuable = b.bb[us + R];
+                if value < VALUE[N] {
+                    valuable |= b.bb[us + N] | b.bb[us + C];
+                }
+                threatened = a.attacks(attacker, prev.to(), occ) & valuable;
+            }
+        }
         b.quiets(|m| {
             if m != self.hash {
                 let mut score = h.quiet(b, m, prev, ply);
                 if bit(m.to()) & checks[b.at(m.from()) & 7] != 0 && see(b, m, -75) {
                     score += 16000;
+                } else if bit(m.from()) & threatened != 0 && see(b, m, 0) {
+                    // Reach the existing counter-move threshold before the
+                    // late quiet cutoff, without granting a depth extension.
+                    score += 7000;
                 }
                 self.push(score, m);
             }

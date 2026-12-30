@@ -152,14 +152,18 @@ pub fn stack(b: &Board) -> usize {
 /// previous position, including after undo, null moves and skipped evaluations.
 #[derive(Clone)]
 pub struct Active {
-    board: Board,
+    // A prior position only supplies piece identities and occupancy, never
+    // the per-piece bitboards, hash, move counters or material of a Board.
+    sq: [u8; 90],
+    colors: [u128; 2],
     views: [View; 2],
     initialized: bool,
 }
 impl Default for Active {
     fn default() -> Self {
         Self {
-            board: Board::start(),
+            sq: [0; 90],
+            colors: [0; 2],
             views: [View { flip: 0, base: 0 }; 2],
             initialized: false,
         }
@@ -228,7 +232,7 @@ impl View {
     #[inline]
     fn push<const ADD: bool>(
         self,
-        b: &Board,
+        sq: &[u8; 90],
         s: usize,
         mut targets: u128,
         piece: bool,
@@ -237,14 +241,14 @@ impl View {
     ) {
         let map = &f.map[self.flip];
         let swap = (self.flip & 1) * 8;
-        let p = b.at(s) ^ swap;
+        let p = usize::from(sq[s]) ^ swap;
         let from = map[s];
         if piece {
             list.push::<ADD>(self.base + f.psq[p][from] as usize);
         }
         while targets != 0 {
             let t = pop(&mut targets);
-            let row = f.threat[id(b.at(s), s, t, b.at(t))][self.flip];
+            let row = f.threat[id(usize::from(sq[s]), s, t, usize::from(sq[t]))][self.flip];
             list.threat::<ADD>(row);
         }
     }
@@ -253,13 +257,13 @@ impl View {
 fn emit_both<const ADD: bool>(
     f: &Features,
     views: [View; 2],
-    b: &Board,
+    sq: &[u8; 90],
     s: usize,
     mut targets: u128,
     piece: bool,
     lists: &mut [Delta; 2],
 ) {
-    let p = b.at(s);
+    let p = usize::from(sq[s]);
     if piece {
         for c in 0..2 {
             let v = views[c];
@@ -268,7 +272,7 @@ fn emit_both<const ADD: bool>(
     }
     while targets != 0 {
         let t = pop(&mut targets);
-        let rows = f.threat[id(p, s, t, b.at(t))];
+        let rows = f.threat[id(p, s, t, usize::from(sq[t]))];
         for c in 0..2 {
             let r = rows[views[c].flip];
             lists[c].threat::<ADD>(r);
@@ -281,33 +285,77 @@ pub(super) fn views(b: &Board) -> (usize, [View; 2]) {
     let key = mirror + 4 * ((views[0].base / PLANE * 7 + views[1].base / PLANE) % 8);
     (key, views)
 }
+// A capture or a swap may leave occupancy unchanged. Compare piece codes
+// directly, including the last ten squares without padding either board.
+#[inline]
+fn changed_squares(old: &[u8; 90], new: &[u8; 90]) -> u128 {
+    let mut mask = 0u128;
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        // SAFETY: SSE2 is baseline on x86-64. The final load spans 74..90;
+        // overlapping bits are identical and OR is idempotent.
+        for i in [0, 16, 32, 48, 64, 74] {
+            let equal = unsafe {
+                let a = _mm_loadu_si128(old.as_ptr().add(i).cast());
+                let b = _mm_loadu_si128(new.as_ptr().add(i).cast());
+                _mm_movemask_epi8(_mm_cmpeq_epi8(a, b)) as u16
+            };
+            mask |= u128::from(!equal) << i;
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    for i in [0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 82] {
+        let word = |sq: &[u8; 90]| u64::from_le_bytes(sq[i..i + 8].try_into().unwrap());
+        let mut diff = word(old) ^ word(new);
+        while diff != 0 {
+            let byte = diff.trailing_zeros() / 8;
+            mask |= bit(i + byte as usize);
+            diff &= !(0xff << (8 * byte));
+        }
+    }
+    mask
+}
+
+#[test]
+fn square_diff_matches_piece_bitboards() {
+    let mut old = Board::start();
+    for fen in include_str!("../../tests/positions.fen").lines() {
+        let new = Board::parse(fen).unwrap();
+        let expected = (1..16).fold(0, |diff, p| diff | (old.bb[p] ^ new.bb[p]));
+        assert_eq!(changed_squares(&old.sq, &new.sq), expected);
+        old = new;
+    }
+    for i in 0..90 {
+        let mut sq = old.sq;
+        sq[i] ^= 1;
+        assert_eq!(changed_squares(&old.sq, &sq), bit(i));
+    }
+}
+
 impl Active {
     #[inline]
     pub fn distance(&self, b: &Board, views: [View; 2]) -> u32 {
         if !self.initialized {
             return 200;
         }
-        let diff = (b.colors[0] ^ self.board.colors[0]) | (b.colors[1] ^ self.board.colors[1]);
+        let diff = (b.colors[0] ^ self.colors[0]) | (b.colors[1] ^ self.colors[1]);
         diff.count_ones()
             + 32 * u32::from(self.views[0] != views[0])
             + 32 * u32::from(self.views[1] != views[1])
     }
     pub fn new(b: &Board, views: [View; 2]) -> Self {
         Self {
-            board: *b,
+            sq: b.sq,
+            colors: b.colors,
             views,
             initialized: true,
         }
     }
     pub fn changes(&self, b: &Board, views: [View; 2], ds: &mut [Delta; 2]) {
         let f = &*FEATURES;
-        let old = &self.board;
+        let old_occ = self.colors[0] | self.colors[1];
         let occ = b.occ();
-        let mut changed = occ ^ old.occ();
-        // Include captures and swaps on squares that are still occupied.
-        for p in 1..16 {
-            changed |= old.bb[p] ^ b.bb[p];
-        }
         let tables = &*TABLES;
         for c in 0..2 {
             let d = &mut ds[c];
@@ -315,11 +363,19 @@ impl Active {
             d.begin = 128;
             d.reset = !self.initialized || views[c] != self.views[c];
         }
+        if ds[0].reset && ds[1].reset {
+            let mut all = occ;
+            while all != 0 {
+                let s = pop(&mut all);
+                let now = tables.attacks(b.at(s), s, occ) & occ;
+                emit_both::<true>(f, views, &b.sq, s, now, true, ds);
+            }
+            return;
+        }
+        let changed = changed_squares(&self.sq, &b.sq);
         let refresh = ds[0].reset || ds[1].reset;
-        let mut all = if !self.initialized {
-            occ
-        } else if refresh {
-            occ | old.occ()
+        let mut all = if refresh {
+            occ | old_occ
         } else {
             // Every removed or replaced source is already in `changed`. For
             // unchanged pieces a single mask of both incoming edges and
@@ -334,7 +390,7 @@ impl Active {
         while all != 0 {
             let s = pop(&mut all);
             let piece = bit(s) & changed != 0;
-            let prev = tables.attacks(old.at(s), s, old.occ()) & old.occ();
+            let prev = tables.attacks(usize::from(self.sq[s]), s, old_occ) & old_occ;
             let now = tables.attacks(b.at(s), s, occ) & occ;
             let edges = if piece {
                 u128::MAX
@@ -342,11 +398,11 @@ impl Active {
                 (prev ^ now) | changed
             };
             if !refresh {
-                if old.at(s) != 0 && (piece || prev & edges != 0) {
-                    emit_both::<false>(f, views, old, s, prev & edges, piece, ds);
+                if self.sq[s] != 0 && (piece || prev & edges != 0) {
+                    emit_both::<false>(f, views, &self.sq, s, prev & edges, piece, ds);
                 }
                 if b.at(s) != 0 && (piece || now & edges != 0) {
-                    emit_both::<true>(f, views, b, s, now & edges, piece, ds);
+                    emit_both::<true>(f, views, &b.sq, s, now & edges, piece, ds);
                 }
                 continue;
             }
@@ -355,14 +411,14 @@ impl Active {
                 let view = views[c];
                 if d.reset {
                     if b.at(s) != 0 {
-                        view.push::<true>(b, s, now, true, d, f);
+                        view.push::<true>(&b.sq, s, now, true, d, f);
                     }
                 } else {
-                    if old.at(s) != 0 && (piece || prev & edges != 0) {
-                        view.push::<false>(old, s, prev & edges, piece, d, f);
+                    if self.sq[s] != 0 && (piece || prev & edges != 0) {
+                        view.push::<false>(&self.sq, s, prev & edges, piece, d, f);
                     }
                     if b.at(s) != 0 && (piece || now & edges != 0) {
-                        view.push::<true>(b, s, now & edges, piece, d, f);
+                        view.push::<true>(&b.sq, s, now & edges, piece, d, f);
                     }
                 }
             }

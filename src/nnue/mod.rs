@@ -1,5 +1,23 @@
 //! Pikafish's 1024 × 32 × 32 network. Weights are shared, accumulators are worker-local.
+mod dispatch;
 mod features;
+#[cfg(any(
+    all(
+        target_arch = "arm",
+        target_endian = "little",
+        any(target_os = "linux", target_os = "android")
+    ),
+    all(
+        any(target_arch = "riscv64", target_arch = "powerpc64"),
+        target_os = "linux"
+    ),
+    target_arch = "loongarch64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+mod other;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod x86;
+use dispatch::Backend;
 pub(crate) use features::MIRROR;
 mod kernels;
 use crate::board::Board;
@@ -38,6 +56,8 @@ struct Stack {
 }
 pub struct Network {
     generation: u64,
+    backend: Backend,
+    simd_report: String,
     bias: Acc,
     rows: Vec<Row>,
     map: [usize; 32],
@@ -145,15 +165,23 @@ impl Network {
         if r.read(&mut [0])? != 0 {
             return Err(invalid());
         }
-        use std::sync::atomic::{AtomicU64, Ordering};
+        use crate::AtomicU64;
+        use std::sync::atomic::Ordering;
         static GENERATION: AtomicU64 = AtomicU64::new(1);
-        Ok(Self {
+        let mut net = Self {
             generation: GENERATION.fetch_add(1, Ordering::Relaxed),
+            backend: Backend::SCALAR,
+            simd_report: String::new(),
             bias,
             rows,
             map,
             stacks,
-        })
+        };
+        (net.backend, net.simd_report) = dispatch::select(&net);
+        Ok(net)
+    }
+    pub fn simd_report(&self) -> &str {
+        &self.simd_report
     }
 }
 
@@ -175,6 +203,8 @@ pub struct Evaluator {
     path: Vec<Frame>,
     spare: usize,
     deltas: [Delta; 2],
+    // Both halves are overwritten before use; no need to zero them at every node.
+    input: [u8; WIDTH],
 }
 impl Default for Evaluator {
     fn default() -> Self {
@@ -186,6 +216,7 @@ impl Default for Evaluator {
             at_ply: Vec::new(),
             spare: 0,
             deltas: Default::default(),
+            input: [0; WIDTH],
         }
     }
 }
@@ -199,6 +230,10 @@ impl Evaluator {
         self.raw_at(b, net, 0)
     }
     pub(crate) fn raw_at(&mut self, b: &Board, net: &Network, ply: usize) -> i32 {
+        let selected = self.prepare_input(b, net, ply);
+        Self::propagate(&net.stacks[selected], &self.input, net.backend)
+    }
+    fn prepare_input(&mut self, b: &Board, net: &Network, ply: usize) -> usize {
         let (slot, views) = features::views(b);
         if self.generation != net.generation {
             // A caller may change EvalFile while keeping its evaluator alive.
@@ -257,7 +292,7 @@ impl Evaluator {
         dest.active = Active::new(b, views);
         dest.slot = slot;
         let acc = &mut dest.acc;
-        let mut input = [0u8; WIDTH];
+        let halves = self.input.as_chunks_mut::<512>().0;
         for (c, a) in acc.iter_mut().enumerate() {
             let d = &self.deltas[c];
             let seed = if d.reset {
@@ -266,31 +301,26 @@ impl Evaluator {
                 &source.acc[c].0
             };
             kernels::update(seed, &mut a.0, &net.rows, d);
-            kernels::transform(&a.0, &mut input.as_chunks_mut::<512>().0[c ^ b.side]);
+            kernels::transform(&a.0, &mut halves[c ^ b.side]);
         }
-        Self::propagate(&net.stacks[net.map[features::stack(b)]], &input)
+        net.map[features::stack(b)]
     }
     pub fn trace(&mut self, b: &Board, net: &Network) -> (usize, Vec<i32>) {
-        let _ = self.raw(b, net);
-        let frame = &self.path[self.at_ply[0]];
-        let mut input = [0; WIDTH];
-        for (c, a) in frame.acc.iter().enumerate() {
-            kernels::transform(&a.0, &mut input.as_chunks_mut::<512>().0[c ^ b.side]);
-        }
+        let selected = self.prepare_input(b, net, 0);
         let buckets = net
             .stacks
             .iter()
-            .map(|stack| Self::propagate(stack, &input))
+            .map(|stack| Self::propagate(stack, &self.input, net.backend))
             .collect();
-        (net.map[features::stack(b)], buckets)
+        (selected, buckets)
     }
     #[inline]
-    fn propagate(stack: &Stack, input: &[u8; WIDTH]) -> i32 {
-        let l1 = kernels::dot(&stack.first, input);
+    fn propagate(stack: &Stack, input: &[u8; WIDTH], backend: Backend) -> i32 {
+        let l1 = backend.apply(&stack.first, input);
         let mut output = [0u8; 128];
         let pair = output.as_chunks_mut::<64>().0;
         kernels::activate::<7, 5>(&l1, &mut pair[0]);
-        let l2 = kernels::dot(&stack.second, &pair[0]);
+        let l2 = backend.apply(&stack.second, &pair[0]);
         kernels::activate::<6, 3>(&l2, &mut pair[1]);
         let sum = kernels::output(&output, &stack.output);
         let v = stack
@@ -305,9 +335,18 @@ impl Evaluator {
     }
 }
 pub fn scale(raw: i32, b: &Board) -> i32 {
+    scale_with_rules(raw, b, crate::rules::Rules::default())
+}
+#[inline]
+pub fn scale_with_rules(raw: i32, b: &Board, rules: crate::rules::Rules) -> i32 {
     let v = raw as i64;
     let v = v + v * b.material as i64 / 80030;
-    (v - v * b.clock as i64 / 244).clamp(-31000, 31000) as i32
+    let decay = match rules.clock_limit() {
+        u16::MAX => 0,
+        120 => v * b.clock as i64 / 244,
+        limit => v * i64::from(b.clock.min(limit)) / (2 * i64::from(limit) + 4),
+    };
+    (v - decay).clamp(-31000, 31000) as i32
 }
 
 #[cfg(test)]

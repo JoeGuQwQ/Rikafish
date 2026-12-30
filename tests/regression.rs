@@ -114,6 +114,26 @@ fn uci(commands: &str) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 #[test]
+fn standard_uci_options() {
+    let output = uci("uci\nquit\n");
+    let options = output
+        .lines()
+        .filter(|line| line.starts_with("option "))
+        .collect::<Vec<_>>();
+    let expected = include_str!("uci-20260925.txt")
+        .replace(
+            "max 1024",
+            &format!("max {}", *rikafish::protocol::MAX_THREADS),
+        )
+        .replace(
+            "max 33554432",
+            &format!("max {}", rikafish::protocol::MAX_HASH_MB),
+        );
+    assert_eq!(options, expected.lines().collect::<Vec<_>>());
+    assert!(output.trim_end().ends_with("uciok"));
+}
+
+#[test]
 fn rejects_invalid_position_without_mutating_board() {
     let text =
         uci("uci\nposition startpos moves h2e2\nposition startpos moves h2e2 h2h3\nd\nquit\n");
@@ -124,7 +144,7 @@ fn rejects_invalid_position_without_mutating_board() {
 #[ignore = "requires pinned pikafish.nnue"]
 fn uci_search() {
     let text = uci(
-        "isready\nsetoption name Threads value 2\nsetoption name MultiPV value 2\nsetoption name UCI_ShowWDL value true\nposition startpos\ngo depth 4 searchmoves h2e2 b2e2\nwait\ngo infinite\nstop\nposition fen 4k4/3R5/9/9/4P4/9/9/9/9/4K4 w - - 0 1\ngo depth 2\nwait\nquit\n",
+        "isready\nsetoption name Threads value 2\nsetoption name MultiPV value 2\nsetoption name ScoreType value Elo\nposition startpos\ngo depth 4 searchmoves h2e2 b2e2\nwait\ngo infinite\nstop\nposition fen 4k4/3R5/9/9/4P4/9/9/9/9/4K4 w - - 0 1\ngo depth 2\nwait\nquit\n",
     );
     assert!(
         text.contains("readyok") && text.contains("multipv 2 score cp") && text.contains(" wdl ")

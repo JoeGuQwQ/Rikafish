@@ -1,12 +1,15 @@
 [package]
 name = "rikafish"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "Rust Xiangqi UCI engine with native Pikafish NNUE evaluation"
 
 [dependencies]
 ruzstd = "0.9.1"
+
+[target.'cfg(not(target_has_atomic = "64"))'.dependencies]
+portable-atomic = "1.15"
 
 [profile.release]
 lto = "thin"

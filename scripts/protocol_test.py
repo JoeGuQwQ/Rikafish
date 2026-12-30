@@ -32,7 +32,7 @@ def main():
     pin(cpus)
     expected = options(args.reference)
     actual = options(args.rust)
-    check(actual == expected and len(expected) == 11, (expected, actual))
+    check(actual == expected and len(expected) == 20, (expected, actual))
     print(json.dumps(dict(reference=digest(args.reference),candidate=digest(args.rust),cpus=cpus)))
     print('UCI option lines match in order:')
     print('\n'.join(actual))
@@ -79,17 +79,17 @@ def main():
             text=ready('setoption name NumaPolicy value '+mode)
             check('Available processors:' in text,text)
             print(mode,text.splitlines()[0])
-        ready('setoption name Threads value 4\nsetoption name Hash value 32\nsetoption name UCI_ShowWDL value true\nsetoption name MultiPV value 3\nposition startpos')
+        ready('setoption name Threads value 4\nsetoption name Hash value 32\nsetoption name ScoreType value Elo\nsetoption name MultiPV value 3\nposition startpos')
         text,_=search('go depth 5 searchmoves h2e2 b2e2 h0g2')
         lines = [l for l in text.splitlines() if l.startswith('info depth 5 ')]
         check(len(lines)==3 and {l.split(' pv ')[1].split()[0] for l in lines}=={'h2e2','b2e2','h0g2'},lines)
         for line in lines:
             check(sum(map(int,re.search(r'wdl (\d+) (\d+) (\d+)',line).groups()))==1000,line)
-        ready('setoption name MultiPV value 1\nsetoption name UCI_ShowWDL value false')
+        ready('setoption name MultiPV value 1\nsetoption name LU_Output value false')
         for n in [1,4,1,4]:
             ready(f'setoption name Threads value {n}\nsetoption name Clear Hash\nposition startpos')
             text,_=search('go nodes 60000',60000,64*(n-1))
-            check(' wdl ' not in text,text)
+            check(' wdl ' in text and 'lowerbound' not in text and 'upperbound' not in text,text)
             for i in range(4):
                 send('go infinite')
                 no_result(0.02)
@@ -117,7 +117,7 @@ def main():
         e.run(f'setoption name EvalFile value {Path("pikafish.nnue").resolve()}\neval','Final evaluation')
         check('+79 (side to move' in e.run('eval','Final evaluation'),'wrong evaluation')
         no_result(.02)
-        print('All named options, clocks, 1/4T stress, ponder and stop: OK')
+        print('Option list, clocks, 1/4T stress, ponder and stop: OK')
     finally:
         e.close()
 
