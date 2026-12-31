@@ -1,9 +1,21 @@
 use super::{Affine, Delta, Row, WIDTH};
 
+// The network layout must agree with both update and transform, independent
+// of which affine kernel wins the startup benchmark. This check is cached
+// process-wide and constant-folds in builds targeting AVX2 directly.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn avx2_layout() -> bool {
+    std::is_x86_feature_detected!("avx2")
+}
+
 // AVX2: interleaving 2 byte rows yields lanes 0..7,16..23,8..15,24..31.
 // Permute the bias only; the final pack naturally undoes this permutation.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[cfg(target_arch = "x86_64")]
 pub(super) fn prepare(bias: &mut [i16; WIDTH], weights: &mut [u8]) {
+    if !avx2_layout() {
+        return;
+    }
     for block in bias.as_chunks_mut::<32>().0 {
         block[8..24].rotate_left(8);
     }
@@ -11,7 +23,7 @@ pub(super) fn prepare(bias: &mut [i16; WIDTH], weights: &mut [u8]) {
         *x ^= 128;
     }
 }
-#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+#[cfg(not(target_arch = "x86_64"))]
 pub(super) fn prepare(_bias: &mut [i16; WIDTH], _weights: &mut [u8]) {}
 
 #[inline]
@@ -88,9 +100,23 @@ pub(super) fn output(input: &[u8; 128], weights: &[i8; 128]) -> i32 {
 
 #[inline]
 pub(super) fn transform(a: &[i16; WIDTH], out: &mut [u8; 512]) {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(target_arch = "x86_64")]
+    if avx2_layout() {
+        // SAFETY: the layout check verifies AVX2 support.
+        return unsafe { transform_avx2(a, out) };
+    }
+    for i in 0..512 {
+        let x = a[i].clamp(0, 255) as u16;
+        let y = a[i + 512].clamp(0, 255) as u16;
+        out[i] = ((x * y) >> 9) as u8;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn transform_avx2(a: &[i16; WIDTH], out: &mut [u8; 512]) {
     // SAFETY: each iteration reads 32 words within each 512-word half and
-    // stores 32 bytes within `out`. AVX2 follows from the target configuration.
+    // stores 32 bytes within `out`.
     unsafe {
         use std::arch::x86_64::*;
         let max = _mm256_set1_epi16(255);
@@ -107,19 +133,14 @@ pub(super) fn transform(a: &[i16; WIDTH], out: &mut [u8; 512]) {
             _mm256_storeu_si256(out.as_mut_ptr().add(i).cast(), packed);
         }
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-    for i in 0..512 {
-        let x = a[i].clamp(0, 255) as u16;
-        let y = a[i + 512].clamp(0, 255) as u16;
-        out[i] = ((x * y) >> 9) as u8;
-    }
 }
 
 // Process 128 lanes per tile, applying every dirty row before the only store.
 // The two sums must not alias, including on repeated evaluation of the same ply.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
 #[inline(never)]
-pub(super) fn update(seed: &[i16; WIDTH], a: &mut [i16; WIDTH], rows: &[Row], d: &Delta) {
+unsafe fn update_avx2(seed: &[i16; WIDTH], a: &mut [i16; WIDTH], rows: &[Row], d: &Delta) {
     use std::arch::x86_64::*;
     static ZERO: Row = Row([-128; WIDTH]);
     let count = d.end - d.begin;
@@ -157,7 +178,7 @@ pub(super) fn update(seed: &[i16; WIDTH], a: &mut [i16; WIDTH], rows: &[Row], d:
     // have pair sums in [-510,510], hence maddubs never saturates. Remove the
     // combined offset once per lane, including the padded zero row.
     let offset = (2 * removed as i16 - padded as i16) * 128;
-    // SAFETY: AVX2 is a compile-time requirement; every pointer in `pairs`
+    // SAFETY: the caller verified AVX2 support. Every pointer in `pairs`
     // addresses a live, aligned, 1024-byte Row, and tile offsets stay in bounds.
     unsafe {
         let bias = _mm256_set1_epi16(offset);
@@ -190,9 +211,18 @@ pub(super) fn update(seed: &[i16; WIDTH], a: &mut [i16; WIDTH], rows: &[Row], d:
     }
 }
 
-#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
 #[inline]
 pub(super) fn update(seed: &[i16; WIDTH], a: &mut [i16; WIDTH], rows: &[Row], d: &Delta) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_layout() {
+        // SAFETY: AVX2 is available and `prepare` used the same layout.
+        return unsafe { update_avx2(seed, a, rows, d) };
+    }
+    update_scalar(seed, a, rows, d);
+}
+
+#[inline]
+fn update_scalar(seed: &[i16; WIDTH], a: &mut [i16; WIDTH], rows: &[Row], d: &Delta) {
     let add = &d.rows[128..d.end];
     let sub = &d.rows[d.begin..128];
     let pairs = add.len().min(sub.len());
@@ -222,7 +252,6 @@ pub(super) fn update(seed: &[i16; WIDTH], a: &mut [i16; WIDTH], rows: &[Row], d:
     }
 }
 
-#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
 #[inline(always)]
 fn apply_single<const ADD: bool>(a: &mut [i16; WIDTH], row: &Row) {
     #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
@@ -248,6 +277,48 @@ fn apply_single<const ADD: bool>(a: &mut [i16; WIDTH], row: &Row) {
                 sum.wrapping_sub(i16::from(w))
             };
         }
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+#[test]
+fn runtime_accumulator_matches_scalar() {
+    if !avx2_layout() {
+        return;
+    }
+    let seed = std::array::from_fn(|i| (i * 131 + 19) as i16);
+    let rows: Vec<_> = (0..40)
+        .map(|i| Row(std::array::from_fn(|j| (i * 29 + j * 13) as i8)))
+        .collect();
+    let mut packed = rows.clone();
+    let mut bias = seed;
+    let mut weights: Vec<u8> = rows.iter().flat_map(|r| r.0.map(|v| v as u8)).collect();
+    prepare(&mut bias, &mut weights);
+    for (row, bytes) in packed.iter_mut().zip(weights.as_chunks::<WIDTH>().0) {
+        row.0 = bytes.map(|v| v as i8);
+    }
+    // Odd lengths need a padded row. Exercise both pointer buffers and
+    // the transition from removed to added rows within a pair.
+    for (remove, add) in [(0, 0), (0, 1), (1, 0), (1, 1), (3, 2), (16, 16), (17, 22)] {
+        let mut delta = Delta::default();
+        delta.begin -= remove;
+        delta.end += add;
+        for (i, slot) in delta.rows[delta.begin..delta.end].iter_mut().enumerate() {
+            *slot = i;
+        }
+        let mut expected = [0; WIDTH];
+        let mut actual = [0; WIDTH];
+        update_scalar(&seed, &mut expected, &rows, &delta);
+        update(&bias, &mut actual, &packed, &delta);
+        let mut out = [0; WIDTH / 2];
+        transform(&actual, &mut out);
+        for (i, &value) in out.iter().enumerate() {
+            let x = expected[i].clamp(0, 255) as u16;
+            let y = expected[i + WIDTH / 2].clamp(0, 255) as u16;
+            assert_eq!(value, ((x * y) >> 9) as u8);
+        }
+        prepare(&mut expected, &mut []);
+        assert_eq!(actual, expected);
     }
 }
 
