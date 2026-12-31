@@ -74,6 +74,8 @@ chmod +x ./rikafish
 | PowerPC64 Linux | AltiVec、VSX |
 | WebAssembly | SIMD128、Relaxed SIMD，需编译时启用相应特性及兼容的运行时 |
 
+从 v0.1.3 起，x86-64 通用版在支持 AVX2 的机器上还会自动加速 NNUE 累加器更新和特征转换。这个判断独立于点积测速，不需要更换权重或手动设置；不支持 AVX2 时仍使用通用实现。
+
 x64 还会单独比较马腿、象眼查表的通用实现与 BMI2-PEXT，结果显示为 `move index`。点积测速不切换整套搜索程序。表中的源码支持不等于已有对应的 Release 安装包；当前 Rust 工具链没有 Elbrus E2K 目标。
 
 运行 `Rikafish.exe simd`（其他平台 `./rikafish simd`）或在 UCI 会话中输入 `simd` 查看各候选耗时和 `selected` 结果。单位为纳秒，越低越好；这里测的是网络前向计算，不是整机搜索 NPS。
